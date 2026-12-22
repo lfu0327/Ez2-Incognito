@@ -1281,12 +1281,20 @@ function loadResIndex(fromClick){
 }
 window.onIndexLoaded=function(b64, dirB64){
   gIdxStale=false;
+  // v2.9.35 F3: an index.json we can't parse must never look like "0 records" and
+  // must block every write, otherwise the next save replaces the whole file.
+  gIdxBroken=false;
   try{
     const txt=decodeURIComponent(escape(atob(b64)));
     gResAbsDir=decodeURIComponent(escape(atob(dirB64)));
     const parsed=JSON.parse(txt);
-    gResRaw=Array.isArray(parsed)?parsed.map((r,idx)=>({...r,_rawIdx:idx})):[];
-  }catch(e){gResRaw=[];}
+    if(!Array.isArray(parsed)) throw new Error('index.json 不是陣列');
+    gResRaw=parsed.map((r,idx)=>({...r,_rawIdx:idx}));
+  }catch(e){
+    gResRaw=[];
+    gIdxBroken=true;
+    alert('⚠️ index.json 無法解析（'+(e&&e.message||e)+'）。\n\n為保護紀錄，這次不會顯示也不允許任何修改／存檔。\n請到紀錄資料夾的 _backup/ 找最近一份正常的備份，複製回 index.json 後按「🔄 重載」。');
+  }
   const rp=document.getElementById('resProg'), rb=document.getElementById('btnReloadRes');
   if(rp) rp.classList.remove('on');
   if(rb){
@@ -1317,12 +1325,16 @@ window.onIndexLoaded=function(b64, dirB64){
 };
 // v2.9.34 P0-3: no index.json writes while a batch is recording, and never from a
 // copy of the index older than the last recording (Rust appends rows meanwhile).
-let gIdxStale=false;
+let gIdxStale=false, gIdxBroken=false;
 function recBusy(){
   const bs=document.getElementById('btnStopRec')||window.btnStop;
   return !!(bs && bs.style.display && bs.style.display!=='none');
 }
 function guardIndexWrite(){
+  if(gIdxBroken){
+    alert('index.json 目前無法解析，為避免覆蓋整份紀錄，已停止這次修改。\n請先從 _backup/ 還原後按「🔄 重載」。');
+    return false;
+  }
   if(recBusy()){
     alert('錄影進行中，請等完成再存。\n（為避免與錄影寫入互相覆蓋，錄影期間不能修改紀錄）');
     return false;
