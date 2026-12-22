@@ -26,28 +26,27 @@ static NSWindow *gTargetBoxWin = nil;
 static NSWindow *gWizWin = nil;
 static WKWebView *gWizWebView = nil;
 
-int ez2_get_chrome_bounds(int *ox, int *oy, int *ow, int *oh) {
-    // Activate Chrome cleanly on the main thread (no Accessibility/AppleEvents needed)
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.google.Chrome"];
-        for (NSRunningApplication *app in apps) {
-            [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-        }
-    });
-    usleep(250000);
+// v2.9.35 F2: only the recorder's own Chrome (PID from Rust) is activated, measured
+// and boxed. The user's everyday Chrome windows are never picked.
+extern int ez2_live_chrome_pid(void);
+
+static BOOL ez2_find_recorder_chrome_rect(CGRect *outRect, CGFloat minSize) {
+    pid_t pid = (pid_t)ez2_live_chrome_pid();
+    if (pid <= 0) return NO;
     CFArrayRef winList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
-    if (!winList) return 0;
-    CGRect chromeRect = CGRectZero;
+    if (!winList) return NO;
     BOOL found = NO;
     CFIndex count = CFArrayGetCount(winList);
     for (CFIndex i = 0; i < count; i++) {
         NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(winList, i);
-        NSString *owner = info[(id)kCGWindowOwnerName];
+        NSNumber *ownerPid = info[(id)kCGWindowOwnerPID];
         NSNumber *layer = info[(id)kCGWindowLayer];
-        if ([owner isEqualToString:@"Google Chrome"] && [layer intValue] == 0) {
+        if (ownerPid && [ownerPid intValue] == pid && [layer intValue] == 0) {
             NSDictionary *b = info[(id)kCGWindowBounds];
-            if (b && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)b, &chromeRect)) {
-                if (chromeRect.size.width > 300 && chromeRect.size.height > 300) {
+            CGRect r = CGRectZero;
+            if (b && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)b, &r)) {
+                if (r.size.width > minSize && r.size.height > minSize) {
+                    *outRect = r;
                     found = YES;
                     break;
                 }
@@ -55,7 +54,20 @@ int ez2_get_chrome_bounds(int *ox, int *oy, int *ow, int *oh) {
         }
     }
     CFRelease(winList);
-    if (!found) return 0;
+    return found;
+}
+
+int ez2_get_chrome_bounds(int *ox, int *oy, int *ow, int *oh) {
+    pid_t pid = (pid_t)ez2_live_chrome_pid();
+    if (pid <= 0) return 0;
+    // Activate only the recorder's Chrome on the main thread (no Accessibility needed)
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    });
+    usleep(250000);
+    CGRect chromeRect = CGRectZero;
+    if (!ez2_find_recorder_chrome_rect(&chromeRect, 300)) return 0;
     if (ox) *ox = (int)chromeRect.origin.x;
     if (oy) *oy = (int)chromeRect.origin.y;
     if (ow) *ow = (int)chromeRect.size.width;
@@ -181,28 +193,8 @@ static void prompt_accessibility_if_needed(void) {
 
 void ez2_show_incognito_red_box(int seconds) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        CFArrayRef winList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
-        if (!winList) return;
-
         CGRect chromeRect = CGRectZero;
-        BOOL found = NO;
-        CFIndex count = CFArrayGetCount(winList);
-        for (CFIndex i = 0; i < count; i++) {
-            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(winList, i);
-            NSString *owner = info[(id)kCGWindowOwnerName];
-            NSNumber *layer = info[(id)kCGWindowLayer];
-            if ([owner isEqualToString:@"Google Chrome"] && [layer intValue] == 0) {
-                NSDictionary *b = info[(id)kCGWindowBounds];
-                if (b && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)b, &chromeRect)) {
-                    if (chromeRect.size.width > 200 && chromeRect.size.height > 200) {
-                        found = YES;
-                        break;
-                    }
-                }
-            }
-        }
-        CFRelease(winList);
-        if (!found) return;
+        if (!ez2_find_recorder_chrome_rect(&chromeRect, 200)) return;
 
         CGFloat mainH = NSScreen.screens.firstObject.frame.size.height;
         CGFloat boxW = 136.0;
