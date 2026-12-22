@@ -44,6 +44,187 @@ fn detect_captcha_kind(cdp: &mut CdpWs) -> Option<String> {
 }
 static REC_LOGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static API_STARTED: AtomicBool = AtomicBool::new(false);
+static API_TOKEN: OnceLock<String> = OnceLock::new();
+static INDEX_LOCK: Mutex<()> = Mutex::new(());
+
+// ---------------------------------------------------------------------------
+// v2.9.34 P0: paths, API token, allowed recording roots
+// ---------------------------------------------------------------------------
+const DEFAULT_REC_ROOT: &str = "~/Desktop/hisstw";
+const DEFAULT_OUT_DIR: &str = "~/Desktop/hisstw/recordings";
+const BACKUP_KEEP: usize = 300;
+const SCHEMA_VERSION: u32 = 2;
+
+fn home_dir() -> String {
+    std::env::var("HOME").unwrap_or_default()
+}
+
+fn expand_tilde(s: &str) -> String {
+    let t = s.trim();
+    if t == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = t.strip_prefix("~/") {
+        return format!("{}/{}", home_dir(), rest);
+    }
+    t.to_string()
+}
+
+fn app_support_dir() -> PathBuf {
+    PathBuf::from(home_dir()).join("Library/Application Support/Ez2Incognito")
+}
+
+fn random_hex(n_bytes: usize) -> String {
+    let mut buf = vec![0u8; n_bytes];
+    let mut ok = false;
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        ok = f.read_exact(&mut buf).is_ok();
+    }
+    if !ok {
+        for b in buf.iter_mut() {
+            *b = (jitter_ms(0, 255) & 0xff) as u8;
+        }
+    }
+    buf.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Token required by POST /record, POST /stop and GET /results.
+/// Stored in ~/Library/Application Support/Ez2Incognito/api-token (mode 0600).
+fn api_token() -> &'static str {
+    API_TOKEN.get_or_init(|| {
+        let dir = app_support_dir();
+        let path = dir.join("api-token");
+        if let Ok(t) = fs::read_to_string(&path) {
+            let t = t.trim().to_string();
+            if t.len() >= 32 {
+                return t;
+            }
+        }
+        let _ = fs::create_dir_all(&dir);
+        let tok = random_hex(24);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(mut f) = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                let _ = f.write_all(tok.as_bytes());
+            }
+        }
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        tok
+    })
+}
+
+/// Recording roots the HTTP API may write to / read from.
+/// Default ~/Desktop/hisstw, plus one absolute or ~ path per line in allowed-roots.txt.
+fn allowed_roots() -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from(expand_tilde(DEFAULT_REC_ROOT))];
+    if let Ok(txt) = fs::read_to_string(app_support_dir().join("allowed-roots.txt")) {
+        for line in txt.lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let p = PathBuf::from(expand_tilde(l));
+            if p.is_absolute() && p.components().count() >= 3 {
+                roots.push(p);
+            }
+        }
+    }
+    roots
+}
+
+/// Returns the expanded path if it is inside an allowed root and has no `..`.
+fn path_in_allowed_root(raw: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(expand_tilde(raw));
+    if !p.is_absolute() {
+        return None;
+    }
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
+    let canon_or = |x: &PathBuf| fs::canonicalize(x).unwrap_or_else(|_| x.clone());
+    for root in allowed_roots() {
+        if p.starts_with(&root) {
+            // If the directory already exists, make sure symlinks don't escape the root.
+            if p.exists() && !canon_or(&p).starts_with(canon_or(&root)) {
+                continue;
+            }
+            return Some(p);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// v2.9.34 P0: index.json backup + atomic write (format stays one object per line)
+// ---------------------------------------------------------------------------
+fn millis_stamp() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_millis())
+        .unwrap_or(0);
+    format!("{}-{:03}", now_parts().0, ms)
+}
+
+fn backup_index(out_dir: &PathBuf) {
+    let idx_path = out_dir.join("index.json");
+    if !idx_path.exists() {
+        return;
+    }
+    let bdir = out_dir.join("_backup");
+    if fs::create_dir_all(&bdir).is_err() {
+        return;
+    }
+    let mut dest = bdir.join(format!("index-{}.json", millis_stamp()));
+    let mut n = 1;
+    while dest.exists() {
+        dest = bdir.join(format!("index-{}-{}.json", millis_stamp(), n));
+        n += 1;
+    }
+    let _ = fs::copy(&idx_path, &dest);
+    // Keep only the newest BACKUP_KEEP backups (only our own index-*.json copies).
+    if let Ok(rd) = fs::read_dir(&bdir) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("index-") && n.ends_with(".json"))
+            .collect();
+        if names.len() > BACKUP_KEEP {
+            names.sort();
+            let extra = names.len() - BACKUP_KEEP;
+            for n in names.into_iter().take(extra) {
+                let _ = fs::remove_file(bdir.join(n));
+            }
+        }
+    }
+}
+
+fn write_index_atomic(out_dir: &PathBuf, content: &str) -> bool {
+    backup_index(out_dir);
+    let idx_path = out_dir.join("index.json");
+    let tmp = out_dir.join(format!(".index.json.tmp-{}", std::process::id()));
+    let ok = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, &idx_path)?;
+        Ok(())
+    })();
+    if ok.is_err() {
+        let _ = fs::remove_file(&tmp);
+        log_rec(&format!("⚠️ index.json 寫入失敗：{:?}", ok.err()));
+        return false;
+    }
+    true
+}
 
 struct CleanChromeSession {
     child: Child,
@@ -881,6 +1062,7 @@ fn is_already_recorded(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, skip_
 }
 
 fn upsert_task_json(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, entry_json: &str) {
+    let _lk = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let idx_path = out_dir.join("index.json");
     let existing = fs::read_to_string(&idx_path).unwrap_or_else(|_| "[]".to_string());
     let q_pat = format!("\"q\":\"{}\"", json_escape(q));
@@ -908,7 +1090,7 @@ fn upsert_task_json(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, entry_js
     };
     entries.push(final_entry);
     let new_content = format!("[\n  {}\n]\n", entries.join(",\n  "));
-    let _ = fs::write(&idx_path, new_content);
+    let _ = write_index_atomic(out_dir, &new_content);
 }
 
 #[derive(Default)]
@@ -1687,11 +1869,22 @@ fn start_record_bg(query_str: String) -> bool {
     true
 }
 
-fn send_http(mut stream: TcpStream, status: &str, ctype: &str, body: &str) {
+fn send_http(stream: TcpStream, status: &str, ctype: &str, body: &str) {
+    send_http_cors(stream, status, ctype, body, None);
+}
+
+/// v2.9.34: no wildcard CORS. Only the app's own wizard page (Origin null / file://)
+/// may read /health and /status from JavaScript.
+fn send_http_cors(mut stream: TcpStream, status: &str, ctype: &str, body: &str, allow_origin: Option<&str>) {
+    let cors = match allow_origin {
+        Some(o) => format!("Access-Control-Allow-Origin: {}\r\nVary: Origin\r\n", o),
+        None => String::new(),
+    };
     let resp = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\n{}X-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         status,
         ctype,
+        cors,
         body.as_bytes().len(),
         body
     );
@@ -1797,6 +1990,25 @@ fn handle_http_client(mut stream: TcpStream) {
         }
     }
     let raw = String::from_utf8_lossy(&buf).to_string();
+    let mut headers: HashMap<String, String> = HashMap::new();
+    if let Some(he) = header_end {
+        for line in String::from_utf8_lossy(&buf[..he]).lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+    }
+    let origin = headers.get("origin").cloned();
+    let wizard_origin: Option<&str> = match origin.as_deref() {
+        Some(o) if o == "null" || o.starts_with("file://") => Some(o),
+        _ => None,
+    };
+    // Write endpoints: no browser requests at all (any Origin header) and a valid token.
+    let token_ok = origin.is_none()
+        && headers
+            .get("x-ez2-token")
+            .map(|t| !t.is_empty() && t.as_str() == api_token())
+            .unwrap_or(false);
     let first_line = raw.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
@@ -1805,6 +2017,7 @@ fn handle_http_client(mut stream: TcpStream) {
     let body = header_end.map(|he| String::from_utf8_lossy(&buf[he..]).to_string()).unwrap_or_default();
 
     if method == "OPTIONS" {
+        // No CORS preflight approval: cross-origin pages cannot send X-Ez2-Token.
         send_http(stream, "204 No Content", "text/plain", "");
         return;
     }
@@ -1818,7 +2031,7 @@ fn handle_http_client(mut stream: TcpStream) {
                 "{{\"ok\":true,\"version\":\"2.9.33\",\"ax\":{},\"screen\":{},\"chrome\":{},\"ffmpeg\":{},\"running\":{}}}",
                 ax != 0, sc != 0, ch != 0, ff != 0, running
             );
-            send_http(stream, "200 OK", "application/json", &out);
+            send_http_cors(stream, "200 OK", "application/json", &out, wizard_origin);
         }
         ("GET", "/status") => {
             let running = REC_RUNNING.load(Ordering::Acquire);
@@ -1829,13 +2042,19 @@ fn handle_http_client(mut stream: TcpStream) {
                 String::new()
             };
             let out = format!("{{\"running\":{},\"logs\":[{}]}}", running, logs_json);
-            send_http(stream, "200 OK", "application/json", &out);
+            send_http_cors(stream, "200 OK", "application/json", &out, wizard_origin);
         }
-        ("POST", "/stop") | ("GET", "/stop") => {
+        (_, "/stop") | (_, "/record") | (_, "/results") if !matches!((method, path), ("POST", "/stop") | ("POST", "/record") | ("GET", "/results")) => {
+            send_http(stream, "405 Method Not Allowed", "application/json", "{\"error\":\"method_not_allowed\",\"hint\":\"/record and /stop are POST only\"}");
+        }
+        (_, "/stop") | (_, "/record") | (_, "/results") if !token_ok => {
+            send_http(stream, "401 Unauthorized", "application/json", "{\"error\":\"missing_or_bad_token\",\"hint\":\"send header X-Ez2-Token from ~/Library/Application Support/Ez2Incognito/api-token; browser requests are refused\"}");
+        }
+        ("POST", "/stop") => {
             REC_CANCEL.store(true, Ordering::Relaxed);
             send_http(stream, "200 OK", "application/json", "{\"stopping\":true}");
         }
-        ("POST", "/record") | ("GET", "/record") => {
+        ("POST", "/record") => {
             let (mut _ax, mut sc, mut _ch, mut _ff) = (0i32, 0i32, 0i32, 0i32);
             unsafe { ez2_get_perm_flags(&mut _ax, &mut sc, &mut _ch, &mut _ff) };
             if sc == 0 {
@@ -1851,6 +2070,12 @@ fn handle_http_client(mut stream: TcpStream) {
                 send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing_query_params\"}");
                 return;
             }
+            let p = parse_query(&effective_qs);
+            let out_dir_raw = p.get("outDir").cloned().unwrap_or_else(|| DEFAULT_OUT_DIR.to_string());
+            if path_in_allowed_root(&out_dir_raw).is_none() {
+                send_http(stream, "403 Forbidden", "application/json", "{\"error\":\"outDir_not_allowed\",\"hint\":\"outDir must be inside ~/Desktop/hisstw or a root listed in allowed-roots.txt\"}");
+                return;
+            }
             if start_record_bg(effective_qs) {
                 send_http(stream, "200 OK", "application/json", "{\"started\":true}");
             } else {
@@ -1859,18 +2084,16 @@ fn handle_http_client(mut stream: TcpStream) {
         }
         ("GET", "/results") => {
             let params = parse_query(qs);
-            let mut dir = params.get("dir").cloned().unwrap_or_else(|| "~/Desktop/hisstw/recordings".to_string());
-            if dir.starts_with("~/") {
-                if let Ok(home) = std::env::var("HOME") {
-                    dir = format!("{}/{}", home, &dir[2..]);
-                }
-            }
-            let idx_path = PathBuf::from(dir).join("index.json");
-            let txt = fs::read_to_string(idx_path).unwrap_or_else(|_| "[]".to_string());
+            let dir = params.get("dir").cloned().unwrap_or_else(|| DEFAULT_OUT_DIR.to_string());
+            let Some(dir_path) = path_in_allowed_root(&dir) else {
+                send_http(stream, "403 Forbidden", "application/json", "{\"error\":\"dir_not_allowed\"}");
+                return;
+            };
+            let txt = fs::read_to_string(dir_path.join("index.json")).unwrap_or_else(|_| "[]".to_string());
             send_http(stream, "200 OK", "application/json", &txt);
         }
         _ => {
-            send_http(stream, "404 Not Found", "application/json", "{\"error\":\"not_found\",\"endpoints\":[\"/health\",\"/status\",\"/record\",\"/stop\",\"/results\"]}");
+            send_http(stream, "404 Not Found", "application/json", "{\"error\":\"not_found\",\"endpoints\":[\"GET /health\",\"GET /status\",\"POST /record\",\"POST /stop\",\"GET /results\"]}");
         }
     }
 }
@@ -1883,6 +2106,7 @@ pub extern "C" fn ez2_start_http_api() {
     {
         return;
     }
+    let _ = api_token();
     thread::spawn(|| {
         if let Ok(listener) = TcpListener::bind("127.0.0.1:19527") {
             for stream in listener.incoming().flatten() {
@@ -1890,6 +2114,16 @@ pub extern "C" fn ez2_start_http_api() {
             }
         }
     });
+}
+
+/// v2.9.34 P0-3: lets the Cocoa shim refuse index.json writes while a batch runs.
+#[no_mangle]
+pub extern "C" fn ez2_is_recording() -> i32 {
+    if REC_RUNNING.load(Ordering::Acquire) {
+        1
+    } else {
+        0
+    }
 }
 
 #[no_mangle]
@@ -1935,4 +2169,117 @@ pub extern "C" fn ez2_show_setup_guide() {
         "首次安裝設定流程（僅需一次）：\n\n1. 建議將「Ez2 無痕查看.app」拖進「應用程式」資料夾（若已在內可略過）。\n2. 點下方「前往系統設定」，在「輔助使用」列表中打開「Ez2 無痕查看」的開關。\n3. 回到報告 HTML 點擊無痕按鈕，即可自動開無痕、紅框閃爍並輸入搜尋。\n\n（若第一次按下按鈕時跳出「自動化」詢問，請按允許）",
         "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
     );
+}
+
+// ---------------------------------------------------------------------------
+// v2.9.34 P3-16: offline tests (run on any host with `cargo test`).
+// The Cocoa shim symbols are stubbed so the crate links without macOS.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[no_mangle]
+    extern "C" fn ez2_show_incognito_red_box(_s: i32) {}
+    #[no_mangle]
+    extern "C" fn ez2_show_target_red_box(_x: i32, _y: i32, _w: i32, _h: i32, _l: *const c_char, _s: i32) {}
+    #[no_mangle]
+    extern "C" fn ez2_rec_status(_m: *const c_char) {}
+    #[no_mangle]
+    extern "C" fn ez2_get_chrome_bounds(_x: *mut i32, _y: *mut i32, _w: *mut i32, _h: *mut i32) -> i32 {
+        0
+    }
+    #[no_mangle]
+    extern "C" fn ez2_get_perm_flags(_ax: *mut i32, sc: *mut i32, _ch: *mut i32, _ff: *mut i32) {
+        unsafe { *sc = 1 };
+    }
+
+    fn with_fake_home<F: FnOnce(&PathBuf)>(f: F) {
+        let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("ez2test-{}-{}", std::process::id(), random_hex(4)));
+        fs::create_dir_all(home.join("Desktop/hisstw/recordings")).unwrap();
+        std::env::set_var("HOME", &home);
+        f(&home);
+        let _ = fs::remove_dir_all(&home);
+    }
+    static TEST_HOME_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn allowed_root_rules() {
+        with_fake_home(|home| {
+            assert!(path_in_allowed_root("~/Desktop/hisstw/recordings").is_some());
+            assert!(path_in_allowed_root("~/Desktop/hisstw/other/sub").is_some());
+            assert!(path_in_allowed_root("/tmp/x").is_none());
+            assert!(path_in_allowed_root("~/Desktop/hisstw/../evil").is_none());
+            assert!(path_in_allowed_root("relative/dir").is_none());
+            assert!(path_in_allowed_root(&format!("{}/Desktop/hisstwX", home.display())).is_none());
+        });
+    }
+
+    #[test]
+    fn upsert_backs_up_and_keeps_line_format() {
+        with_fake_home(|home| {
+            let dir = home.join("Desktop/hisstw/recordings");
+            upsert_task_json(&dir, "a b", "tw", "example.com", "{\"status\":\"done\",\"q\":\"a b\",\"gl\":\"tw\",\"domain\":\"example.com\",\"recorded_at\":\"1\"}");
+            upsert_task_json(&dir, "c", "de", "example.com", "{\"status\":\"pending\",\"q\":\"c\",\"gl\":\"de\",\"domain\":\"example.com\"}");
+            upsert_task_json(&dir, "c", "de", "example.com", "{\"status\":\"done\",\"q\":\"c\",\"gl\":\"de\",\"domain\":\"example.com\"}");
+            let txt = fs::read_to_string(dir.join("index.json")).unwrap();
+            let lines: Vec<&str> = txt.lines().collect();
+            assert_eq!(lines[0], "[");
+            assert_eq!(lines.len(), 4, "{}", txt); // [ + 2 objects + ]
+            assert!(!txt.contains("pending"));
+            let n_bak = fs::read_dir(dir.join("_backup")).unwrap().count();
+            assert_eq!(n_bak, 2); // first write had nothing to back up
+        });
+    }
+
+    fn http(req: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            handle_http_client(s);
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        h.join().unwrap();
+        out
+    }
+
+    #[test]
+    fn http_api_is_locked_down() {
+        with_fake_home(|_home| {
+            let tok = api_token().to_string();
+            // health: no wildcard CORS; wizard origin echoed
+            let r = http("GET /health HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n");
+            assert!(r.starts_with("HTTP/1.1 200"));
+            assert!(!r.contains("Access-Control-Allow-Origin"));
+            let r = http("GET /health HTTP/1.1\r\nOrigin: null\r\n\r\n");
+            assert!(r.contains("Access-Control-Allow-Origin: null"));
+            // GET /record refused
+            let r = http("GET /record?q=x&domain=a.com HTTP/1.1\r\n\r\n");
+            assert!(r.starts_with("HTTP/1.1 405"), "{}", r);
+            // POST without token
+            let r = http("POST /stop HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+            assert!(r.starts_with("HTTP/1.1 401"), "{}", r);
+            // token but from a browser (Origin present)
+            let r = http(&format!("POST /stop HTTP/1.1\r\nOrigin: null\r\nX-Ez2-Token: {}\r\nContent-Length: 0\r\n\r\n", tok));
+            assert!(r.starts_with("HTTP/1.1 401"), "{}", r);
+            // token, outDir outside root
+            let body = "{\"q\":\"x\",\"domain\":\"a.com\",\"outDir\":\"/tmp/evil\"}";
+            let r = http(&format!("POST /record HTTP/1.1\r\nX-Ez2-Token: {}\r\nContent-Length: {}\r\n\r\n{}", tok, body.len(), body));
+            assert!(r.starts_with("HTTP/1.1 403"), "{}", r);
+            // results outside root
+            let r = http(&format!("GET /results?dir=/etc HTTP/1.1\r\nX-Ez2-Token: {}\r\n\r\n", tok));
+            assert!(r.starts_with("HTTP/1.1 403"), "{}", r);
+            let r = http(&format!("GET /results HTTP/1.1\r\nX-Ez2-Token: {}\r\n\r\n", tok));
+            assert!(r.starts_with("HTTP/1.1 200"), "{}", r);
+            // stop with token works
+            let r = http(&format!("POST /stop HTTP/1.1\r\nX-Ez2-Token: {}\r\nContent-Length: 0\r\n\r\n", tok));
+            assert!(r.starts_with("HTTP/1.1 200"), "{}", r);
+            REC_CANCEL.store(false, Ordering::Relaxed);
+        });
+    }
 }
