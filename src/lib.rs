@@ -6,7 +6,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::raw::c_char;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -381,11 +381,20 @@ struct CleanChromeSession {
 }
 
 static LIVE_CHROME: OnceLock<Mutex<Option<CleanChromeSession>>> = OnceLock::new();
+/// v2.9.35 F2: PID of the recorder's own Chrome (0 = none). The Obj-C side only
+/// measures/records windows owned by this PID, never the user's everyday Chrome.
+static LIVE_CHROME_PID: AtomicU32 = AtomicU32::new(0);
+
+#[no_mangle]
+pub extern "C" fn ez2_live_chrome_pid() -> i32 {
+    LIVE_CHROME_PID.load(Ordering::Acquire) as i32
+}
 
 fn close_live_chrome() {
     if let Some(m) = LIVE_CHROME.get() {
         if let Ok(mut guard) = m.lock() {
             if let Some(mut sess) = guard.take() {
+                LIVE_CHROME_PID.store(0, Ordering::Release);
                 let _ = sess.child.kill();
                 let _ = sess.child.wait();
                 let _ = fs::remove_dir_all(&sess.prof_dir);
@@ -403,6 +412,7 @@ fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str
             if alive && sess.proxy == proxy {
                 reuse_port = Some(sess.port);
             } else {
+                LIVE_CHROME_PID.store(0, Ordering::Release);
                 let _ = sess.child.kill();
                 let _ = sess.child.wait();
                 let _ = fs::remove_dir_all(&sess.prof_dir);
@@ -467,8 +477,9 @@ fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str
         let _ = chrome.kill();
         let _ = chrome.wait();
         let _ = fs::remove_dir_all(&prof_dir);
-        return Err("無法連線 Chrome DevTools (19222)".to_string());
+        return Err(format!("無法連線 Chrome DevTools（埠 {}）", port));
     };
+    LIVE_CHROME_PID.store(chrome.id(), Ordering::Release);
     if let Ok(mut guard) = m.lock() {
         *guard = Some(CleanChromeSession {
             child: chrome,
@@ -493,6 +504,16 @@ fn rec_log_path() -> PathBuf {
     let dir = PathBuf::from(home_dir()).join("Library/Logs");
     let _ = fs::create_dir_all(&dir);
     dir.join("Ez2Incognito.log")
+}
+
+/// v2.9.35 L2: keep log lines short (full SERP JSON made the log grow fast).
+fn log_trim(s: &str) -> String {
+    if s.chars().count() <= 600 {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(600).collect();
+        format!("{}…(+{} 字)", head, s.chars().count() - 600)
+    }
 }
 
 fn log_rec(msg: &str) {
@@ -1391,8 +1412,12 @@ fn record_one_keyword(
 
     let tmp_mp4 = out_dir.join(format!("{}-{}-tmp.mp4", slugify(q), gl));
     let (mut rx, mut ry, mut rw, mut rh) = (60i32, 60i32, 1280i32, 820i32);
-    unsafe {
-        let _ = ez2_get_chrome_bounds(&mut rx, &mut ry, &mut rw, &mut rh);
+    // v2.9.35 F2: bounds come only from the recorder's own Chrome window (matched by
+    // PID). If it can't be found, stop rather than record a guessed screen area that
+    // may contain other windows.
+    let got = unsafe { ez2_get_chrome_bounds(&mut rx, &mut ry, &mut rw, &mut rh) };
+    if got == 0 {
+        return Err("CHROME_WINDOW:找不到錄影專用的 Chrome 視窗（可能被最小化或在其他桌面），為避免錄到別的視窗已停止這筆".to_string());
     }
     let region = format!("{},{},{},{}", rx, ry, rw, rh);
     thread::sleep(Duration::from_millis(jitter_ms(700, 1700)));
@@ -1552,9 +1577,20 @@ fn record_one_keyword(
             HOST_JS
         );
 
-        if let Some(resp) = cdp.eval_js(&find_js) {
-            log_rec(&format!("  page {} find_js resp: {}", page, resp));
-            if let Some(val) = json_extract_value_str(&resp) {
+        // v2.9.35 F1: a failed/timed-out evaluation (Chrome closed, DevTools dropped,
+        // JS exception) must never be recorded as "not ranked". Stop this keyword with
+        // an error row instead.
+        let find_resp = cdp.eval_js(&find_js);
+        let find_val = find_resp.as_deref().and_then(json_extract_value_str);
+        if find_val.is_none() {
+            log_rec(&format!("  page {} find_js FAILED: {:?}", page, find_resp.as_deref().map(|s| s.chars().take(300).collect::<String>())));
+            stop_screencapture(&mut sc);
+            let _ = fs::remove_file(&tmp_mp4);
+            return Err(format!("CDP_LOST:第 {} 頁讀不到搜尋結果（Chrome 斷線、關閉或逾時），這筆不記成未進榜", page));
+        }
+        if let Some(resp) = find_resp {
+            log_rec(&format!("  page {} find_js resp: {}", page, log_trim(&resp)));
+            if let Some(val) = find_val {
                 if page == 1 {
                     page1_tops = extract_json_field_str(&val, "tops");
                 }
@@ -1651,22 +1687,34 @@ fn record_one_keyword(
         if page < max_pages {
             thread::sleep(Duration::from_millis(jitter_ms(1100, 2400)));
             send_status(&format!("{} 第 {} 頁未找到，翻往第 {} 頁…", idx_label, page, page + 1));
-            let next_js = "(()=>{const n=document.querySelector('a#pnnext');if(!n)return 'NONE';n.scrollIntoView({block:'center'});n.click();return 'CLICKED';})()";
-            if let Some(resp) = cdp.eval_js(next_js) {
-                if json_extract_value_str(&resp).as_deref() != Some("CLICKED") {
-                    break;
+            // v2.9.35 H1: mark the current results container before clicking, then wait
+            // until the marker is gone (new page) — the old page also has h3s, so
+            // "h3 exists" alone could rescan page N as page N+1.
+            let next_js = "(()=>{const n=document.querySelector('a#pnnext');if(!n)return 'NONE';document.querySelectorAll('#rso,#search').forEach(e=>e.setAttribute('data-ez2-old','1'));window.__ez2OldHref=location.href;n.scrollIntoView({block:'center'});n.click();return 'CLICKED';})()";
+            match cdp.eval_js(next_js).as_deref().and_then(json_extract_value_str).as_deref() {
+                Some("CLICKED") => {}
+                Some(_) => break, // no next link: fewer result pages than max_pages
+                None => {
+                    stop_screencapture(&mut sc);
+                    let _ = fs::remove_file(&tmp_mp4);
+                    return Err(format!("CDP_LOST:翻往第 {} 頁時 Chrome 沒有回應，這筆不記成未進榜", page + 1));
                 }
-            } else {
-                break;
             }
             thread::sleep(Duration::from_millis(700));
-            for _ in 0..20 {
-                if let Some(r) = cdp.eval_js("((document.readyState==='complete' && document.querySelectorAll('#rso h3,#search h3,#captcha-form').length>0) || location.pathname.startsWith('/sorry'))?'SERP_OK':'WAIT'") {
+            let mut nav_ok = false;
+            for _ in 0..48 {
+                if let Some(r) = cdp.eval_js("(location.pathname.startsWith('/sorry') || (document.readyState==='complete' && !document.querySelector('[data-ez2-old]') && document.querySelectorAll('#rso h3,#search h3,#captcha-form').length>0))?'SERP_OK':'WAIT'") {
                     if json_extract_value_str(&r).as_deref() == Some("SERP_OK") {
+                        nav_ok = true;
                         break;
                     }
                 }
                 thread::sleep(Duration::from_millis(250));
+            }
+            if !nav_ok {
+                stop_screencapture(&mut sc);
+                let _ = fs::remove_file(&tmp_mp4);
+                return Err(format!("PAGE_NAV_TIMEOUT:第 {} 頁 12 秒內沒有載入完成，這筆不記成未進榜", page + 1));
             }
         }
     }
