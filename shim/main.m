@@ -376,7 +376,7 @@ static void ez2_notify_index_write(int code, NSString *what) {
                                               styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
-    [w setTitle:@"Ez2 無痕查看 · v2.9.34"];
+    [w setTitle:@"Ez2 無痕查看 · v2.9.35"];
     [w setContentMinSize:NSMakeSize(520, 175)];
     [w center];
     [w setDelegate:self];
@@ -937,7 +937,7 @@ static void ez2_notify_index_write(int code, NSString *what) {
                     [ud synchronize];
                 }
             }
-            NSString *curVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"2.9.34";
+            NSString *curVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"2.9.35";
             NSString *lastVer = [ud stringForKey:@"lastSeenVersion"];
             BOOL isNewer = (lastVer != nil) && ([curVer compare:lastVer options:NSNumericSearch] == NSOrderedDescending);
             BOOL expand = (!authorized) || isNewer;

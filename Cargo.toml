@@ -1,6 +1,6 @@
 [package]
 name = "ez2_incognito"
-version = "2.9.34"
+version = "2.9.35"
 edition = "2021"
 
 [lib]

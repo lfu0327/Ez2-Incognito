@@ -385,7 +385,7 @@ body.client-mode .internal-only{display:none!important}
   <div class="status-bar">
     <div class="status-pill">
       <span>Ez2 無痕查看</span>
-      <small id="verTag" style="font-size:11.5px;opacity:.75;font-weight:600;user-select:none">v2.9.34</small>
+      <small id="verTag" style="font-size:11.5px;opacity:.75;font-weight:600;user-select:none">v2.9.35</small>
       <span id="authBadge" class="badge-wait">檢查中</span>
     </div>
     <div style="display:flex;align-items:center;gap:10px">
@@ -587,7 +587,7 @@ body.client-mode .internal-only{display:none!important}
   </div>
   <div id="wizMain">
   <div class="hd">
-    <h2>Mac「Ez2 無痕查看」首次安裝教學 <small style="font-size:11.5px;opacity:.7;font-weight:600">v2.9.34</small></h2>
+    <h2>Mac「Ez2 無痕查看」首次安裝教學 <small style="font-size:11.5px;opacity:.7;font-weight:600">v2.9.35</small></h2>
     <span id="prog" style="font-size:12.5px;color:var(--muted)">0／6 已確認</span>
   </div>
   <div id="wizTrustBar" class="trust-bar">
@@ -809,7 +809,7 @@ window.enterDockMode=function(){
   dockBlinkOn=true;
   cur=1;
   render();
-  document.querySelector('.hd h2').textContent='邊看邊設定 v2.9.34（懸浮）';
+  document.querySelector('.hd h2').textContent='邊看邊設定 v2.9.35（懸浮）';
   prog.textContent='對照步驟 2→6';
   go.disabled=false;
   go.classList.remove('locked');
@@ -833,6 +833,7 @@ const accToggle=document.getElementById('accToggle'), accLbl=document.getElement
 const authBadge=document.getElementById('authBadge'), verNote=document.getElementById('verNote');
 const btnTheme=document.getElementById('btnTheme');
 const DEV_CHANGELOG=[
+  '[v2.9.35] 穩定性大修（審查 38 項）：① Chrome 斷線或 JS 沒回應時記為錯誤，不再記成「未進榜」；翻頁會確認真的換到新頁 ② 只量測、框選錄影專用 Chrome 的視窗（依 PID），不會錄到平常用的 Chrome ③ index.json 讀不到或格式不對就停止寫入；錯誤列保留為歷史、只取代 pending 列；手動編輯名次／檔案會標「✍️ 人工補登」並清掉舊 abs_rank、sha256 ④ screencapture 一律在結束或取消時停止（有時間上限），App 關閉也會停錄影 ⑤ 國別代碼驗證（uk→gb，錯的直接停止）⑥ 影片太小或太短判為失敗；ffmpeg 有 10 分鐘上限 ⑦ 一般連結直接開搜尋頁，不再自動貼上＋Enter；錄影連結開始前先確認 ⑧ 每日上限改算 Google 搜尋頁數（預設 400 頁）⑨ /status 沒 token 不回 Log；開發 Log 改走 App 內部 ⑩ 瘦身與匯出 ZIP 改在背景執行、失敗會還原；build-app.sh 先在暫存資料夾建置並驗證簽章才取代 dist ⑪ CSV 防公式注入、檔案連結逐段編碼、CDP 封包上限、Log 5MB 輪替、API 同時連線上限 16。',
   '[v2.9.34] 安全與正確性大改版：① 本機 API 上鎖（/record、/stop 改 POST＋token，無 CORS *，outDir 限 ~/Desktop/hisstw，其他根目錄可寫在 ~/Library/Application Support/Ez2Incognito/allowed-roots.txt）② index.json 原子寫入＋自動備份（留 300 份）＋錄影中禁止 UI 寫入 ③ 瘦身改搬到 _archive/ 且只動 🟣(隱) 列 ④ 匯出 ZIP 附 manifest.json（SHA-256）⑤ 最新名次只取完成紀錄、GEO 欄只放 GEO、待續跑／失敗／驗證阻擋移到問題診斷、續跑排除被擋組合 ⑥ 網域改主機名比對（不再把 nothisstw.com 算成自家）、AI 摘要引用只算摘要框內連結 ⑦ 記錄出口 IP 國別、名次改絕對名次 abs_rank ⑧ hl 依國別自動（可選舊版／手動）⑨ 影片 SHA-256、可選燒字、SERP 解析失敗停止、磁碟 <2GB／每日上限停止、Log 寫 ~/Library/Logs/Ez2Incognito.log ⑩ 目標網域改必填、不再預設清展；build-app.sh 不再 ad-hoc 簽章。',
   '[v2.9.33] Tab 4 新增獨立【問題診斷】欄位＋點擊開啟【問題診斷清單彈窗】（自動彙整網址序號後綴、跨國語系錯配、歷史著陸頁飄移、掉出首頁/掉出榜、驗證阻擋/缺檔、首頁未獲 AIO 引用，支援單筆／全專案切換與一鍵複製修復清單；對客戶模式自動隱藏）',
   '[v2.9.32] 競爭對手升級【僅顯示對應網站 Icon、Hover 展開首頁競品排行卡】＋ 歷史時間軸彈窗繪入【多競爭對手平滑走勢曲線與互動圖例對照】（Rust 引擎擴充掃描首頁前 8 名競品）',

@@ -54,7 +54,7 @@ const DEFAULT_REC_ROOT: &str = "~/Desktop/hisstw";
 const DEFAULT_OUT_DIR: &str = "~/Desktop/hisstw/recordings";
 const BACKUP_KEEP: usize = 300;
 const SCHEMA_VERSION: u32 = 2;
-const APP_VERSION: &str = "2.9.34";
+const APP_VERSION: &str = "2.9.35";
 const MIN_FREE_DISK_GB: f64 = 2.0;
 /// v2.9.35 M14: Google result pages per day, all folders together.
 const DEFAULT_DAILY_CAP: usize = 400;
