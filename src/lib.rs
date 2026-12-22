@@ -534,7 +534,13 @@ fn log_rec(msg: &str) {
     }
 }
 
+/// v2.9.35 M2: set once a batch has reported its final DONE:/ERR: line.
+static FINAL_SENT: AtomicBool = AtomicBool::new(false);
+
 fn send_status(msg: &str) {
+    if msg.starts_with("DONE:") || msg.starts_with("ERR:") {
+        FINAL_SENT.store(true, Ordering::Release);
+    }
     log_rec(msg);
     if let Ok(c) = CString::new(msg) {
         unsafe { ez2_rec_status(c.as_ptr()) };
@@ -1055,10 +1061,46 @@ fn slugify(s: &str) -> String {
     }
 }
 
-fn stop_screencapture(child: &mut Child) {
-    let pid = child.id().to_string();
-    let _ = Command::new("/bin/kill").args(["-INT", &pid]).status();
-    let _ = child.wait();
+/// v2.9.35 H2: PID of the running `screencapture -v` (0 = none), so app quit /
+/// session cleanup can stop it; ScProc also stops it on every early return or panic.
+static SC_PID: AtomicU32 = AtomicU32::new(0);
+
+struct ScProc(Option<Child>);
+
+impl Drop for ScProc {
+    fn drop(&mut self) {
+        stop_screencapture(self);
+    }
+}
+
+fn stop_screencapture(sc: &mut ScProc) {
+    if let Some(mut child) = sc.0.take() {
+        let pid = child.id().to_string();
+        let _ = Command::new("/bin/kill").args(["-INT", &pid]).status();
+        // give screencapture up to 5 s to finalise the file, then force it
+        let mut done = false;
+        for _ in 0..50 {
+            if let Ok(Some(_)) = child.try_wait() {
+                done = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if !done {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        SC_PID.store(0, Ordering::Release);
+    }
+}
+
+/// Stop a screencapture started by this app from outside the recording thread
+/// (app quit / window close). SIGINT lets it finalise the file it was writing.
+fn kill_orphan_screencapture() {
+    let pid = SC_PID.swap(0, Ordering::AcqRel);
+    if pid != 0 {
+        let _ = Command::new("/bin/kill").args(["-INT", &pid.to_string()]).status();
+    }
 }
 
 fn base64_decode(s: &str) -> Vec<u8> {
@@ -1262,27 +1304,92 @@ fn is_already_recorded(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, skip_
     false
 }
 
-fn upsert_task_json(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, entry_json: &str) {
+/// v2.9.35 H4: index.json must be one JSON object per line between `[` and `]`.
+/// Anything else (pretty-printed JSON, a hand edit, a truncated file) is refused
+/// so a write can never silently drop the rows it can't see.
+fn index_line_format_ok(content: &str) -> bool {
+    let mut saw_open = false;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !saw_open {
+            if t == "[]" || t == "[" {
+                saw_open = true;
+                continue;
+            }
+            return false;
+        }
+        if t == "]" || t == "[]" {
+            continue;
+        }
+        let r = t.trim_end_matches(',');
+        if !(r.starts_with('{') && r.ends_with('}')) {
+            return false;
+        }
+    }
+    true
+}
+
+/// v2.9.35 H6: a country code is exactly two ASCII letters (uk → gb).
+fn normalize_gl(raw: &str) -> Option<String> {
+    let g = raw.trim().to_ascii_lowercase();
+    let g = if g == "uk" { "gb".to_string() } else { g };
+    if g.len() == 2 && g.bytes().all(|b| b.is_ascii_lowercase()) {
+        Some(g)
+    } else {
+        None
+    }
+}
+
+fn upsert_task_json(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, entry_json: &str) -> Result<(), String> {
     let _lk = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let idx_path = out_dir.join("index.json");
-    let existing = fs::read_to_string(&idx_path).unwrap_or_else(|_| "[]".to_string());
+    // v2.9.35 H4: only a missing file counts as empty; any other read error
+    // (permissions, iCloud placeholder, bad UTF-8) stops instead of overwriting.
+    let existing = match fs::read_to_string(&idx_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "[]".to_string(),
+        Err(e) => {
+            let m = format!("INDEX_WRITE:讀不到 index.json（{}），為避免覆蓋舊紀錄已停止寫入", e);
+            log_rec(&m);
+            return Err(m);
+        }
+    };
+    if !index_line_format_ok(&existing) {
+        let m = "INDEX_WRITE:index.json 不是「一行一筆」格式（可能被手動編輯或寫壞），為避免丟失紀錄已停止寫入；可到 _backup 找最近的備份".to_string();
+        log_rec(&m);
+        return Err(m);
+    }
     let q_pat = format!("\"q\":\"{}\"", json_escape(q));
     let gl_pat = format!("\"gl\":\"{}\"", gl);
     let dom_pat = format!("\"domain\":\"{}\"", json_escape(domain));
     let mut entries: Vec<String> = Vec::new();
     let mut inherit_hidden = false;
+    let mut total_rows = 0usize;
+    let mut dropped = 0usize;
     for line in existing.lines() {
         let t = line.trim().trim_end_matches(',');
         if t.starts_with('{') && t.ends_with('}') {
+            total_rows += 1;
             let is_same = t.contains(&q_pat) && t.contains(&gl_pat) && (!t.contains("\"domain\":\"") || t.contains(&dom_pat));
             if is_same && t.contains("\"client_hidden\":true") {
                 inherit_hidden = true;
             }
-            if is_same && (t.contains("\"status\":\"pending\"") || t.contains("\"status\":\"error\"")) {
+            // v2.9.35 M6: only the placeholder "pending" row is replaced; earlier
+            // error rows stay as history (the wizard uses the latest row per key).
+            if is_same && t.contains("\"status\":\"pending\"") {
+                dropped += 1;
                 continue;
             }
             entries.push(t.to_string());
         }
+    }
+    if entries.len() + dropped != total_rows {
+        let m = "INDEX_WRITE:index.json 列數核對不符，已停止寫入".to_string();
+        log_rec(&m);
+        return Err(m);
     }
     let final_entry = if inherit_hidden && !entry_json.contains("\"client_hidden\":") && entry_json.ends_with('}') {
         format!("{},\"client_hidden\":true}}", &entry_json[..entry_json.len() - 1])
@@ -1291,7 +1398,11 @@ fn upsert_task_json(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, entry_js
     };
     entries.push(final_entry);
     let new_content = format!("[\n  {}\n]\n", entries.join(",\n  "));
-    let _ = write_index_atomic(out_dir, &new_content);
+    if write_index_atomic(out_dir, &new_content) {
+        Ok(())
+    } else {
+        Err("INDEX_WRITE:index.json 寫入失敗（磁碟滿或沒有權限？），已停止批次".to_string())
+    }
 }
 
 #[derive(Default)]
@@ -1422,9 +1533,14 @@ fn record_one_keyword(
     let region = format!("{},{},{},{}", rx, ry, rw, rh);
     thread::sleep(Duration::from_millis(jitter_ms(700, 1700)));
     send_status(&format!("{} 開始動態視窗錄影（{}）…", idx_label, region));
-    let mut sc = Command::new("/usr/sbin/screencapture")
+    // v2.9.35 H2: -V caps the recording length so a crashed/killed app can never
+    // leave screencapture recording forever.
+    let max_secs = (90 + max_pages * 75).min(900).to_string();
+    let sc_child = Command::new("/usr/sbin/screencapture")
         .args([
             "-v",
+            "-V",
+            &max_secs,
             "-R",
             &region,
             tmp_mp4.to_str().unwrap_or("/tmp/ez2-rec.mp4"),
@@ -1433,6 +1549,8 @@ fn record_one_keyword(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("無法啟動 screencapture ({})", e))?;
+    SC_PID.store(sc_child.id(), Ordering::Release);
+    let mut sc = ScProc(Some(sc_child));
 
     thread::sleep(Duration::from_millis(450));
     let focus_js = "(()=>{const el=document.querySelector('textarea[name=q],input[name=q]');if(!el)return 'NO_INPUT';el.focus();el.click();el.value='';return 'FOCUSED';})()";
@@ -1874,7 +1992,7 @@ fn record_one_keyword(
             &entry,
             &format!("{},\"abs_rank\":{},{}", opts.meta_json(), if save_page > 0 { found_abs } else { 0 }, sha),
         );
-        upsert_task_json(out_dir, q, gl, domain, &entry);
+        upsert_task_json(out_dir, q, gl, domain, &entry)?;
         send_status(&format!(
             "{} ✅ {}{}｜已存 {}.mp4 ({}KB) + 首圖.webp + 全頁-full.webp",
             idx_label, p_label, if geo.has_aio && !geo.aio_cited { " (有AIO未引用)" } else { "" }, base, mp4_kb
@@ -1899,7 +2017,7 @@ fn record_one_keyword(
             geo.has_aio
         );
         let entry = add_json_fields(&entry, &format!("{},\"abs_rank\":0", opts.meta_json()));
-        upsert_task_json(out_dir, q, gl, domain, &entry);
+        upsert_task_json(out_dir, q, gl, domain, &entry)?;
         send_status(&format!("{} 前 {} 頁未找到 {}（已標記完成並略過存檔）", idx_label, max_pages, domain));
     } else {
         let base = format!("{}-{}-{}-notfound-p{}", slug, gl, stamp, max_pages);
@@ -1933,7 +2051,7 @@ fn record_one_keyword(
                 sha256_file(&final_mp4)
             ),
         );
-        upsert_task_json(out_dir, q, gl, domain, &entry);
+        upsert_task_json(out_dir, q, gl, domain, &entry)?;
         send_status(&format!("{} 前 {} 頁未找到 {}｜已存 {}.mp4", idx_label, max_pages, domain, base));
     }
     Ok(())
@@ -1951,7 +2069,7 @@ fn auto_record_inner(query_str: &str) {
     // v2.9.34 P2-12: no hard-coded default client domain.
     let raw_domain = params.get("domain").cloned().unwrap_or_default();
     let domain = normalize_domain(&raw_domain);
-    let default_gl = params.get("gl").cloned().unwrap_or_else(|| "au".to_string());
+    let default_gl_raw = params.get("gl").cloned().unwrap_or_else(|| "au".to_string());
     let max_pages: u32 = params
         .get("maxPages")
         .and_then(|s| s.parse().ok())
@@ -2014,19 +2132,36 @@ fn auto_record_inner(query_str: &str) {
     }
 
     let (_, today_str, time_now, recorded_now) = now_parts();
-    REC_CANCEL.store(false, Ordering::Relaxed);
+    // v2.9.35 H6: reject anything that is not a two-letter country code.
+    let Some(default_gl) = normalize_gl(&default_gl_raw) else {
+        send_status(&format!("ERR:預設國別「{}」不是兩個英文字母的國別代碼（例如 tw、us、gb）", default_gl_raw.trim()));
+        return;
+    };
     let mut parsed_tasks: Vec<(String, String)> = Vec::new();
+    let mut bad_gl_lines: Vec<String> = Vec::new();
     for raw_line in &queries {
         let (q, line_gl) = if let Some((left, right)) = raw_line.split_once('|') {
-            let lgl = right.trim().to_lowercase();
-            let norm = if lgl == "uk" { "gb".to_string() } else if lgl.is_empty() { default_gl.clone() } else { lgl };
-            (left.trim().to_string(), norm)
+            if right.trim().is_empty() {
+                (left.trim().to_string(), default_gl.clone())
+            } else {
+                match normalize_gl(right) {
+                    Some(g) => (left.trim().to_string(), g),
+                    None => {
+                        bad_gl_lines.push(raw_line.clone());
+                        continue;
+                    }
+                }
+            }
         } else {
             (raw_line.clone(), default_gl.clone())
         };
         if !q.is_empty() {
             parsed_tasks.push((q, line_gl));
         }
+    }
+    if !bad_gl_lines.is_empty() {
+        send_status(&format!("ERR:以下 {} 行的國別不是兩個英文字母（例如 tw、us、gb），請修正後再開始：{}", bad_gl_lines.len(), bad_gl_lines.join("、")));
+        return;
     }
     let comp_val = if company.is_empty() { domain.as_str() } else { company.as_str() };
     for (q, line_gl) in &parsed_tasks {
@@ -2045,7 +2180,10 @@ fn auto_record_inner(query_str: &str) {
             );
             let pend_meta = RecOpts { hl: hl_for_gl(line_gl, &hl_mode, &hl_manual), egress: egress.clone(), overlay };
             let pend = add_json_fields(&pend, &pend_meta.meta_json());
-            upsert_task_json(&out_dir, q, line_gl, &domain, &pend);
+            if let Err(e) = upsert_task_json(&out_dir, q, line_gl, &domain, &pend) {
+                send_status(&format!("ERR:{}", e.trim_start_matches("INDEX_WRITE:")));
+                return;
+            }
         }
     }
 
@@ -2110,6 +2248,11 @@ fn auto_record_inner(query_str: &str) {
                 parse_fail_streak = 0;
             }
             Err(err) => {
+                if let Some(m) = err.strip_prefix("INDEX_WRITE:") {
+                    close_live_chrome();
+                    send_status(&format!("ERR:{}｜成功 {} / 略過 {} / 失敗 {}（影片檔已存在資料夾，未寫進清單）", m, ok_count, skip_count, err_count + 1));
+                    return;
+                }
                 if REC_CANCEL.load(Ordering::Relaxed) {
                     close_live_chrome();
                     send_status(&format!("ERR:已手動停止｜成功 {} / 略過 {} / 失敗 {}", ok_count, skip_count, err_count));
@@ -2155,7 +2298,11 @@ fn auto_record_inner(query_str: &str) {
                     json_escape(&cap_status)
                 );
                 let err_entry = add_json_fields(&err_entry, &opts.meta_json());
-                upsert_task_json(&out_dir, q, line_gl, &domain, &err_entry);
+                if let Err(e) = upsert_task_json(&out_dir, q, line_gl, &domain, &err_entry) {
+                    close_live_chrome();
+                    send_status(&format!("ERR:{}｜成功 {} / 略過 {} / 失敗 {}", e.trim_start_matches("INDEX_WRITE:"), ok_count, skip_count, err_count));
+                    return;
+                }
                 if parse_fail_streak >= 2 {
                     send_status(&format!("ERR:連續 {} 筆「SERP 結構無法解析」，判斷是 Google 版面改變或網路異常，已停止批次（預覽圖已存在資料夾）｜成功 {} / 略過 {} / 失敗 {}", parse_fail_streak, ok_count, skip_count, err_count));
                     return;
@@ -2198,6 +2345,13 @@ fn auto_record_inner(query_str: &str) {
 struct RunningGuard;
 impl Drop for RunningGuard {
     fn drop(&mut self) {
+        // v2.9.35 M2: if the batch thread died (panic) before reporting DONE/ERR, tell
+        // the UI so it doesn't stay on "執行中" forever, and stop leftovers.
+        if !FINAL_SENT.load(Ordering::Acquire) {
+            kill_orphan_screencapture();
+            close_live_chrome();
+            send_status("ERR:錄影程序意外中止（內部錯誤），已停止批次；詳情請看 ~/Library/Logs/Ez2Incognito.log");
+        }
         REC_RUNNING.store(false, Ordering::Release);
     }
 }
@@ -2209,6 +2363,10 @@ fn start_record_bg(query_str: String) -> bool {
     {
         return false;
     }
+    // v2.9.35 H3: clear a stale/early Stop here, before the (slow) preflight, so a
+    // Stop pressed during preflight is honoured instead of being reset later.
+    REC_CANCEL.store(false, Ordering::Relaxed);
+    FINAL_SENT.store(false, Ordering::Release);
     thread::spawn(move || {
         let _guard = RunningGuard;
         auto_record_inner(&query_str);
@@ -2483,7 +2641,7 @@ pub extern "C" fn ez2_write_index(dir: *const c_char, content: *const c_char) ->
         return 2;
     }
     let t = body.trim_start();
-    if !t.starts_with('[') {
+    if !t.starts_with('[') || !index_line_format_ok(&body) {
         return 2;
     }
     let _g = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2509,6 +2667,9 @@ pub extern "C" fn ez2_is_recording() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn ez2_cleanup_session() {
+    // v2.9.35 H2: app quit / window close also stops a running batch and recorder.
+    REC_CANCEL.store(true, Ordering::Relaxed);
+    kill_orphan_screencapture();
     close_live_chrome();
 }
 
@@ -2601,9 +2762,9 @@ mod tests {
     fn upsert_backs_up_and_keeps_line_format() {
         with_fake_home(|home| {
             let dir = home.join("Desktop/hisstw/recordings");
-            upsert_task_json(&dir, "a b", "tw", "example.com", "{\"status\":\"done\",\"q\":\"a b\",\"gl\":\"tw\",\"domain\":\"example.com\",\"recorded_at\":\"1\"}");
-            upsert_task_json(&dir, "c", "de", "example.com", "{\"status\":\"pending\",\"q\":\"c\",\"gl\":\"de\",\"domain\":\"example.com\"}");
-            upsert_task_json(&dir, "c", "de", "example.com", "{\"status\":\"done\",\"q\":\"c\",\"gl\":\"de\",\"domain\":\"example.com\"}");
+            upsert_task_json(&dir, "a b", "tw", "example.com", "{\"status\":\"done\",\"q\":\"a b\",\"gl\":\"tw\",\"domain\":\"example.com\",\"recorded_at\":\"1\"}").unwrap();
+            upsert_task_json(&dir, "c", "de", "example.com", "{\"status\":\"pending\",\"q\":\"c\",\"gl\":\"de\",\"domain\":\"example.com\"}").unwrap();
+            upsert_task_json(&dir, "c", "de", "example.com", "{\"status\":\"done\",\"q\":\"c\",\"gl\":\"de\",\"domain\":\"example.com\"}").unwrap();
             let txt = fs::read_to_string(dir.join("index.json")).unwrap();
             let lines: Vec<&str> = txt.lines().collect();
             assert_eq!(lines[0], "[");
@@ -2612,6 +2773,52 @@ mod tests {
             let n_bak = fs::read_dir(dir.join("_backup")).unwrap().count();
             assert_eq!(n_bak, 2); // first write had nothing to back up
         });
+    }
+
+    #[test]
+    fn upsert_keeps_error_history_and_drops_only_pending() {
+        with_fake_home(|home| {
+            let dir = home.join("Desktop/hisstw/recordings");
+            upsert_task_json(&dir, "k", "tw", "example.com", "{\"status\":\"pending\",\"q\":\"k\",\"gl\":\"tw\",\"domain\":\"example.com\"}").unwrap();
+            upsert_task_json(&dir, "k", "tw", "example.com", "{\"status\":\"error\",\"q\":\"k\",\"gl\":\"tw\",\"domain\":\"example.com\"}").unwrap();
+            upsert_task_json(&dir, "k", "tw", "example.com", "{\"status\":\"pending\",\"q\":\"k\",\"gl\":\"tw\",\"domain\":\"example.com\"}").unwrap();
+            upsert_task_json(&dir, "k", "tw", "example.com", "{\"status\":\"done\",\"q\":\"k\",\"gl\":\"tw\",\"domain\":\"example.com\"}").unwrap();
+            let txt = fs::read_to_string(dir.join("index.json")).unwrap();
+            assert!(!txt.contains("pending"), "{}", txt);
+            assert!(txt.contains("\"status\":\"error\""), "{}", txt);
+            assert!(txt.contains("\"status\":\"done\""), "{}", txt);
+        });
+    }
+
+    #[test]
+    fn upsert_refuses_unreadable_or_reformatted_index() {
+        with_fake_home(|home| {
+            let dir = home.join("Desktop/hisstw/recordings");
+            fs::create_dir_all(&dir).unwrap();
+            // pretty-printed JSON (not one object per line) must not be overwritten
+            let pretty = "[\n  {\n    \"q\": \"old\",\n    \"gl\": \"tw\"\n  }\n]\n";
+            fs::write(dir.join("index.json"), pretty).unwrap();
+            let r = upsert_task_json(&dir, "n", "tw", "example.com", "{\"status\":\"done\",\"q\":\"n\",\"gl\":\"tw\"}");
+            assert!(r.is_err());
+            assert_eq!(fs::read_to_string(dir.join("index.json")).unwrap(), pretty);
+            // a read error other than "missing" (here: index.json is a directory) stops too
+            let dir2 = home.join("Desktop/hisstw/rec2");
+            fs::create_dir_all(dir2.join("index.json")).unwrap();
+            assert!(upsert_task_json(&dir2, "n", "tw", "example.com", "{\"q\":\"n\"}").is_err());
+        });
+    }
+
+    #[test]
+    fn index_format_and_gl_validation() {
+        assert!(index_line_format_ok("[]\n"));
+        assert!(index_line_format_ok("[\n  {\"a\":1},\n  {\"b\":2}\n]\n"));
+        assert!(!index_line_format_ok("[\n  {\n \"a\":1\n }\n]"));
+        assert!(!index_line_format_ok("garbage"));
+        assert_eq!(normalize_gl("UK").as_deref(), Some("gb"));
+        assert_eq!(normalize_gl(" tw ").as_deref(), Some("tw"));
+        assert_eq!(normalize_gl("t\"w"), None);
+        assert_eq!(normalize_gl("usa"), None);
+        assert_eq!(normalize_gl("t1"), None);
     }
 
     fn http(req: &str) -> String {
