@@ -1432,7 +1432,7 @@ fn record_one_keyword(
         thread::sleep(Duration::from_millis(250));
     }
 
-    send_status(&format!("{} 逐字輸入「{}」並按 Enter 搜尋…", idx_label, q));
+    send_status(&format!("{} 以程式逐字填入「{}」（JS 設值＋模擬事件，非實體鍵盤）並送出搜尋…", idx_label, q));
     if has_input {
         let chars: Vec<char> = q.chars().collect();
         let (min_d, max_d) = if chars.len() > 22 { (28, 52) } else { (45, 82) };
@@ -2327,8 +2327,8 @@ fn handle_http_client(mut stream: TcpStream) {
             unsafe { ez2_get_perm_flags(&mut ax, &mut sc, &mut ch, &mut ff) };
             let running = REC_RUNNING.load(Ordering::Acquire);
             let out = format!(
-                "{{\"ok\":true,\"version\":\"2.9.33\",\"ax\":{},\"screen\":{},\"chrome\":{},\"ffmpeg\":{},\"running\":{}}}",
-                ax != 0, sc != 0, ch != 0, ff != 0, running
+                "{{\"ok\":true,\"version\":\"{}\",\"ax\":{},\"screen\":{},\"chrome\":{},\"ffmpeg\":{},\"running\":{}}}",
+                APP_VERSION, ax != 0, sc != 0, ch != 0, ff != 0, running
             );
             send_http_cors(stream, "200 OK", "application/json", &out, wizard_origin);
         }

@@ -47,9 +47,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.9.33</string>
+  <string>2.9.34</string>
   <key>CFBundleVersion</key>
-  <string>68</string>
+  <string>69</string>
   <key>LSMinimumSystemVersion</key>
   <string>11.0</string>
   <key>LSUIElement</key>
@@ -87,8 +87,10 @@ if [[ -n "$SIGN_ID" ]]; then
   echo "Using persistent code signing identity: $SIGN_ID"
   codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
 else
-  echo "Note: No Developer ID / Ez2LocalSign found; using ad-hoc signature (-)."
-  codesign --force --deep --sign - "$APP_DIR"
+  # v2.9.34: 不再退回 ad-hoc 簽章（-）。ad-hoc 每次重編簽章都會變，macOS 會把「輔助使用／螢幕錄製」權限當成新 App 而失效。
+  echo "ERROR: 找不到 Developer ID Application 或 Ez2LocalSign 簽章憑證，已停止打包（不會用 ad-hoc 簽章）。" >&2
+  echo "請先在「鑰匙圈存取」確認 Ez2LocalSign 憑證存在且可用於程式碼簽署，再重跑 ./build-app.sh。" >&2
+  exit 1
 fi
 ditto -c -k --keepParent "$APP_DIR" "$OUT_DIR/Ez2Incognito-macOS.zip"
 echo "Done: $APP_DIR"
