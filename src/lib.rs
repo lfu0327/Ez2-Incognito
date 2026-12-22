@@ -4,9 +4,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::raw::c_char;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -538,13 +538,26 @@ fn log_trim(s: &str) -> String {
     }
 }
 
+/// v2.9.35 L2: the log file rolls over to Ez2Incognito.log.1 at this size.
+const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+static LOG_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn rotate_log_if_big(path: &Path, limit: u64) {
+    if fs::metadata(path).map(|m| m.len() >= limit).unwrap_or(false) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        let _ = fs::rename(path, PathBuf::from(old));
+    }
+}
+
 fn log_rec(msg: &str) {
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(rec_log_path())
     {
-        let _ = writeln!(f, "{}", msg);
+        let _g = LOG_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = rec_log_path();
+        rotate_log_if_big(&path, LOG_ROTATE_BYTES);
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{}", msg);
+        }
     }
     let m = REC_LOGS.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(mut v) = m.lock() {
@@ -812,7 +825,13 @@ fn extract_ws_path(json_str: &str) -> Option<String> {
 struct CdpWs {
     stream: TcpStream,
     next_id: u32,
+    /// v2.9.35 L1: set when a read failed part-way through a frame; the byte stream
+    /// is then out of step, so every later read fails instead of misparsing.
+    broken: bool,
 }
+
+/// v2.9.35 L1: largest CDP message we accept (full-page screenshots are the biggest).
+const CDP_MAX_MSG: u64 = 64 * 1024 * 1024;
 
 impl CdpWs {
     fn connect(port: u16, ws_path: &str) -> Option<Self> {
@@ -838,7 +857,7 @@ impl CdpWs {
         if !hs.contains("101") {
             return None;
         }
-        Some(Self { stream, next_id: 1 })
+        Some(Self { stream, next_id: 1, broken: false })
     }
 
     fn send_text(&mut self, txt: &str) -> bool {
@@ -863,11 +882,34 @@ impl CdpWs {
     }
 
     fn recv_text(&mut self) -> Option<String> {
+        if self.broken {
+            return None;
+        }
+        let r = self.recv_text_inner();
+        if r.is_none() && self.broken {
+            log_rec("  CDP stream out of step (partial frame or oversize), connection dropped");
+        }
+        r
+    }
+
+    fn recv_text_inner(&mut self) -> Option<String> {
         let mut full = Vec::new();
         let mut in_text = false;
         loop {
-            let mut h = [0u8; 2];
-            self.stream.read_exact(&mut h).ok()?;
+            // A timeout before the first byte of a frame is harmless (nothing consumed).
+            let mut h0 = [0u8; 1];
+            if self.stream.read_exact(&mut h0).is_err() {
+                // Between fragments of one message we'd lose the first half.
+                if in_text {
+                    self.broken = true;
+                }
+                return None;
+            }
+            // From here on a failure leaves us mid-frame.
+            self.broken = true;
+            let mut h1 = [0u8; 1];
+            self.stream.read_exact(&mut h1).ok()?;
+            let h = [h0[0], h1[0]];
             let fin = (h[0] & 0x80) != 0;
             let opcode = h[0] & 0x0f;
             let masked = (h[1] & 0x80) != 0;
@@ -881,12 +923,16 @@ impl CdpWs {
                 self.stream.read_exact(&mut b).ok()?;
                 len = u64::from_be_bytes(b);
             }
+            if len > CDP_MAX_MSG || full.len() as u64 + len > CDP_MAX_MSG {
+                return None; // stays broken: we can't skip an oversize frame safely
+            }
             let mut mask_key = [0u8; 4];
             if masked {
                 self.stream.read_exact(&mut mask_key).ok()?;
             }
             let mut data = vec![0u8; len as usize];
             self.stream.read_exact(&mut data).ok()?;
+            self.broken = false;
             if masked {
                 for i in 0..data.len() {
                     data[i] ^= mask_key[i % 4];
@@ -2624,6 +2670,10 @@ fn handle_http_client(mut stream: TcpStream) {
     }
 }
 
+/// v2.9.35 L11
+const HTTP_MAX_CONN: usize = 16;
+static HTTP_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
 #[no_mangle]
 pub extern "C" fn ez2_start_http_api() {
     if API_STARTED
@@ -2636,7 +2686,23 @@ pub extern "C" fn ez2_start_http_api() {
     thread::spawn(|| {
         if let Ok(listener) = TcpListener::bind("127.0.0.1:19527") {
             for stream in listener.incoming().flatten() {
-                thread::spawn(|| handle_http_client(stream));
+                // v2.9.35 L11: cap concurrent connections so a flood can't spawn
+                // unbounded threads; extra ones are closed straight away.
+                if HTTP_ACTIVE.fetch_add(1, Ordering::AcqRel) >= HTTP_MAX_CONN {
+                    HTTP_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                    drop(stream);
+                    continue;
+                }
+                thread::spawn(move || {
+                    struct Slot;
+                    impl Drop for Slot {
+                        fn drop(&mut self) {
+                            HTTP_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _slot = Slot;
+                    handle_http_client(stream);
+                });
             }
         }
     });
@@ -2647,8 +2713,11 @@ pub extern "C" fn ez2_start_http_api() {
 /// share the recorder's lock, refuse while a batch is recording, and always
 /// back up + write atomically. Returns 0 ok, 1 recording (refused), 2 bad args,
 /// 3 write failed.
+/// # Safety
+/// Called only from the Obj-C shim. Each pointer must be null or a valid
+/// NUL-terminated C string that stays alive for the call (v2.9.35 L12).
 #[no_mangle]
-pub extern "C" fn ez2_write_index(dir: *const c_char, content: *const c_char) -> i32 {
+pub unsafe extern "C" fn ez2_write_index(dir: *const c_char, content: *const c_char) -> i32 {
     if dir.is_null() || content.is_null() {
         return 2;
     }
@@ -2657,10 +2726,11 @@ pub extern "C" fn ez2_write_index(dir: *const c_char, content: *const c_char) ->
     if REC_RUNNING.load(Ordering::Acquire) {
         return 1;
     }
-    let d = PathBuf::from(expand_tilde(dir_s.trim()));
-    if !d.is_absolute() || d.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-        return 2;
-    }
+    // v2.9.35 L8: same folder rule as the HTTP API (allowed roots, no `..`, no symlink escape).
+    let Some(d) = path_in_allowed_root(dir_s.trim()) else {
+        log_rec(&format!("  writeIndex refused: folder not in allowed roots: {}", dir_s.trim()));
+        return 4;
+    };
     let t = body.trim_start();
     if !t.starts_with('[') || !index_line_format_ok(&body) {
         return 2;
@@ -2699,8 +2769,11 @@ pub extern "C" fn ez2_stop_auto_record() {
     REC_CANCEL.store(true, Ordering::Relaxed);
 }
 
+/// # Safety
+/// Called only from the Obj-C shim. Each pointer must be null or a valid
+/// NUL-terminated C string that stays alive for the call (v2.9.35 L12).
 #[no_mangle]
-pub extern "C" fn ez2_handle_url(url_ptr: *const c_char) {
+pub unsafe extern "C" fn ez2_handle_url(url_ptr: *const c_char) {
     if url_ptr.is_null() {
         return;
     }
@@ -2710,8 +2783,11 @@ pub extern "C" fn ez2_handle_url(url_ptr: *const c_char) {
     }
 }
 
+/// # Safety
+/// Called only from the Obj-C shim. Each pointer must be null or a valid
+/// NUL-terminated C string that stays alive for the call (v2.9.35 L12).
 #[no_mangle]
-pub extern "C" fn ez2_start_auto_record(query_ptr: *const c_char) {
+pub unsafe extern "C" fn ez2_start_auto_record(query_ptr: *const c_char) {
     if query_ptr.is_null() {
         return;
     }
@@ -2827,6 +2903,45 @@ mod tests {
             fs::create_dir_all(dir2.join("index.json")).unwrap();
             assert!(upsert_task_json(&dir2, "n", "tw", "example.com", "{\"q\":\"n\"}").is_err());
         });
+    }
+
+    #[test]
+    fn cdp_rejects_oversize_frame_and_stays_broken() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            // small good frame, then a header announcing a 1 GiB payload
+            c.write_all(&[0x81, 2, b'o', b'k']).unwrap();
+            let mut big = vec![0x81u8, 127];
+            big.extend_from_slice(&(1u64 << 30).to_be_bytes());
+            c.write_all(&big).unwrap();
+            c.write_all(&[0x81, 2, b'h', b'i']).unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut ws = CdpWs { stream, next_id: 1, broken: false };
+        assert_eq!(ws.recv_text().as_deref(), Some("ok"));
+        assert_eq!(ws.recv_text(), None);
+        assert!(ws.broken);
+        // even though bytes follow, a broken stream is never parsed again
+        assert_eq!(ws.recv_text(), None);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn log_rotates_past_limit() {
+        let dir = std::env::temp_dir().join(format!("ez2-logrot-{}", random_hex(4)));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.log");
+        fs::write(&p, vec![b'a'; 100]).unwrap();
+        rotate_log_if_big(&p, 1000);
+        assert!(p.exists());
+        rotate_log_if_big(&p, 50);
+        assert!(!p.exists());
+        assert_eq!(fs::read(dir.join("x.log.1")).unwrap().len(), 100);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

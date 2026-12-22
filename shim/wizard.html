@@ -1365,6 +1365,7 @@ function guardIndexWrite(){
 window.onIndexWriteResult=function(code, what){
   if(code===0) return;
   if(code===1) alert('錄影進行中，這次修改沒有寫入 index.json。請等錄影完成後再操作一次。');
+  else if(code===4) alert('這個資料夾不在允許寫入的範圍（預設 ~/Desktop/hisstw），index.json 沒有變動。要用其他資料夾，請把它加到 ~/Library/Application Support/Ez2Incognito/allowed-roots.txt。');
   else alert('index.json 寫入失敗（代碼 '+code+'），原檔未變動；備份在同資料夾 _backup/。');
   loadResIndex();
 };
