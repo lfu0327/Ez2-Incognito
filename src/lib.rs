@@ -2117,6 +2117,40 @@ pub extern "C" fn ez2_start_http_api() {
 }
 
 /// v2.9.34 P0-3: lets the Cocoa shim refuse index.json writes while a batch runs.
+/// v2.9.34 P0-3/P0-4: the wizard's index.json writes go through here so they
+/// share the recorder's lock, refuse while a batch is recording, and always
+/// back up + write atomically. Returns 0 ok, 1 recording (refused), 2 bad args,
+/// 3 write failed.
+#[no_mangle]
+pub extern "C" fn ez2_write_index(dir: *const c_char, content: *const c_char) -> i32 {
+    if dir.is_null() || content.is_null() {
+        return 2;
+    }
+    let dir_s = unsafe { CStr::from_ptr(dir) }.to_string_lossy().to_string();
+    let body = unsafe { CStr::from_ptr(content) }.to_string_lossy().to_string();
+    if REC_RUNNING.load(Ordering::Acquire) {
+        return 1;
+    }
+    let d = PathBuf::from(expand_tilde(dir_s.trim()));
+    if !d.is_absolute() || d.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return 2;
+    }
+    let t = body.trim_start();
+    if !t.starts_with('[') {
+        return 2;
+    }
+    let _g = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if REC_RUNNING.load(Ordering::Acquire) {
+        return 1;
+    }
+    let _ = fs::create_dir_all(&d);
+    if write_index_atomic(&d, &body) {
+        0
+    } else {
+        3
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn ez2_is_recording() -> i32 {
     if REC_RUNNING.load(Ordering::Acquire) {

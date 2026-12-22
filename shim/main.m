@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <WebKit/WebKit.h>
+#import <CommonCrypto/CommonDigest.h>
 
 extern void ez2_handle_url(const char *url);
 extern void ez2_start_auto_record(const char *query);
@@ -8,6 +9,8 @@ extern void ez2_stop_auto_record(void);
 extern void ez2_start_http_api(void);
 extern void ez2_cleanup_session(void);
 extern void ez2_show_info(void);
+extern int ez2_is_recording(void);
+extern int ez2_write_index(const char *dir, const char *content);
 
 static BOOL has_ffmpeg(void);
 
@@ -258,6 +261,37 @@ void ez2_show_incognito_red_box(int seconds) {
 @property (nonatomic, assign) NSRect savedPreMaxFrame;
 @property (nonatomic, assign) BOOL hasSavedPreMaxFrame;
 @end
+
+
+// v2.9.34: SHA-256 of a file (streamed), lowercase hex; nil if unreadable.
+static NSString *ez2_sha256_file(NSString *path) {
+    NSInputStream *ins = [NSInputStream inputStreamWithFileAtPath:path];
+    if (!ins) return nil;
+    [ins open];
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    uint8_t buf[65536];
+    NSInteger n;
+    BOOL ok = YES;
+    while ((n = [ins read:buf maxLength:sizeof(buf)]) != 0) {
+        if (n < 0) { ok = NO; break; }
+        CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+    }
+    [ins close];
+    if (!ok) return nil;
+    unsigned char md[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(md, &ctx);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", md[i]];
+    return hex;
+}
+
+// v2.9.34: tell the wizard an index write was refused / failed.
+static void ez2_notify_index_write(int code, NSString *what) {
+    if (!gWizWebView) return;
+    NSString *js = [NSString stringWithFormat:@"if(window.onIndexWriteResult)onIndexWriteResult(%d,'%@');", code, what];
+    [gWizWebView evaluateJavaScript:js completionHandler:nil];
+}
 
 @implementation AppDelegate
 
@@ -532,9 +566,10 @@ void ez2_show_incognito_red_box(int seconds) {
         if (sep.location != NSNotFound) {
             NSString *dir = [[payload substringToIndex:sep.location] stringByExpandingTildeInPath];
             NSString *jsonStr = [payload substringFromIndex:sep.location + 1];
-            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-            NSString *idxPath = [dir stringByAppendingPathComponent:@"index.json"];
-            [jsonStr writeToFile:idxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            // v2.9.34: shared lock with the recorder, refused while recording,
+            // backup to _backup/ + atomic rename (all inside Rust).
+            int rc = ez2_write_index([dir UTF8String], [jsonStr UTF8String]);
+            ez2_notify_index_write(rc, @"save");
         }
     } else if ([body hasPrefix:@"exportZip:"]) {
         NSString *payload = [body substringFromIndex:[@"exportZip:" length]];
@@ -565,6 +600,28 @@ void ez2_show_incognito_red_box(int seconds) {
                             [fm copyItemAtPath:src toPath:[stageDir stringByAppendingPathComponent:fn] error:nil];
                         }
                     }
+                }
+                // v2.9.34 P2-14b: manifest.json with SHA-256 of every packaged file.
+                {
+                    NSMutableArray *mf = [NSMutableArray array];
+                    NSDirectoryEnumerator *en = [fm enumeratorAtPath:stageDir];
+                    NSString *rel;
+                    while ((rel = [en nextObject])) {
+                        NSString *absPath = [stageDir stringByAppendingPathComponent:rel];
+                        BOOL isDir = NO;
+                        if (![fm fileExistsAtPath:absPath isDirectory:&isDir] || isDir) continue;
+                        NSString *h = ez2_sha256_file(absPath);
+                        NSDictionary *at = [fm attributesOfItemAtPath:absPath error:nil];
+                        [mf addObject:@{@"file": rel, @"bytes": @([at fileSize]), @"sha256": (h ?: @"")}];
+                    }
+                    NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
+                    NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
+                    NSDictionary *manifest = @{@"generator": [@"Ez2 無痕查看 " stringByAppendingString:ver],
+                                               @"created_at": [iso stringFromDate:[NSDate date]],
+                                               @"algorithm": @"SHA-256",
+                                               @"files": mf};
+                    NSData *mj = [NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:nil];
+                    if (mj) [mj writeToFile:[stageDir stringByAppendingPathComponent:@"manifest.json"] atomically:YES];
                 }
                 [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
                 NSString *zipName = [pkgName stringByAppendingString:@".zip"];
@@ -685,9 +742,17 @@ void ez2_show_incognito_red_box(int seconds) {
             if (nl2.location != NSNotFound) {
                 NSString *filesJson = [rest substringToIndex:nl2.location];
                 NSString *indexStr = [rest substringFromIndex:nl2.location + 1];
+                // v2.9.34 P0-2/P0-3: never while a batch is recording; files are
+                // moved to <dir>/_archive/ (never deleted), index written via Rust.
+                if (ez2_is_recording()) {
+                    ez2_notify_index_write(1, @"slim");
+                    return;
+                }
                 NSData *fData = [filesJson dataUsingEncoding:NSUTF8StringEncoding];
                 NSArray *files = [NSJSONSerialization JSONObjectWithData:fData options:0 error:nil];
                 NSFileManager *fm = [NSFileManager defaultManager];
+                NSString *archDir = [dir stringByAppendingPathComponent:@"_archive"];
+                [fm createDirectoryAtPath:archDir withIntermediateDirectories:YES attributes:nil error:nil];
                 unsigned long long freedBytes = 0;
                 NSUInteger delCnt = 0;
                 if ([files isKindOfClass:[NSArray class]]) {
@@ -699,16 +764,21 @@ void ez2_show_incognito_red_box(int seconds) {
                         if ([fm fileExistsAtPath:target]) {
                             NSDictionary *attrs = [fm attributesOfItemAtPath:target error:nil];
                             unsigned long long sz = [attrs fileSize];
-                            if ([fm removeItemAtPath:target error:nil]) {
+                            NSString *dest = [archDir stringByAppendingPathComponent:baseName];
+                            if ([fm fileExistsAtPath:dest]) {
+                                NSString *stem = [baseName stringByDeletingPathExtension];
+                                dest = [archDir stringByAppendingPathComponent:
+                                        [NSString stringWithFormat:@"%@-%@.mp4", stem, [[[NSUUID UUID] UUIDString] substringToIndex:8]]];
+                            }
+                            if ([fm moveItemAtPath:target toPath:dest error:nil]) {
                                 freedBytes += sz;
                                 delCnt++;
                             }
                         }
                     }
                 }
-                [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-                NSString *idxPath = [dir stringByAppendingPathComponent:@"index.json"];
-                [indexStr writeToFile:idxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                int rc = ez2_write_index([dir UTF8String], [indexStr UTF8String]);
+                if (rc != 0) ez2_notify_index_write(rc, @"slim");
                 unsigned long long freedKB = freedBytes / 1024;
                 if (gWizWebView) {
                     NSString *js = [NSString stringWithFormat:@"if(window.onMediaSlimmed)onMediaSlimmed(%lu,%llu);", (unsigned long)delCnt, freedKB];

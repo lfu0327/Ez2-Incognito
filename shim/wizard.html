@@ -1224,6 +1224,7 @@ window.onRecStatus=function(msg){
     }
   }
   if(msg.startsWith('DONE:')||msg.startsWith('ERR:')){
+    gIdxStale=true;
     btnStart.disabled=false;
     btnStop.style.display='none';
     recState.textContent=msg.startsWith('DONE:')?'完成':'已停止';
@@ -1259,6 +1260,7 @@ function loadResIndex(fromClick){
   window.webkit?.messageHandlers?.ez2?.postMessage('loadIndex:'+d);
 }
 window.onIndexLoaded=function(b64, dirB64){
+  gIdxStale=false;
   try{
     const txt=decodeURIComponent(escape(atob(b64)));
     gResAbsDir=decodeURIComponent(escape(atob(dirB64)));
@@ -1293,7 +1295,33 @@ window.onIndexLoaded=function(b64, dirB64){
   populateResFilters();
   renderResults();
 };
+// v2.9.34 P0-3: no index.json writes while a batch is recording, and never from a
+// copy of the index older than the last recording (Rust appends rows meanwhile).
+let gIdxStale=false;
+function recBusy(){
+  const bs=document.getElementById('btnStopRec')||window.btnStop;
+  return !!(bs && bs.style.display && bs.style.display!=='none');
+}
+function guardIndexWrite(){
+  if(recBusy()){
+    alert('錄影進行中，請等完成再存。\n（為避免與錄影寫入互相覆蓋，錄影期間不能修改紀錄）');
+    return false;
+  }
+  if(gIdxStale){
+    showToast('🔄 錄影剛寫入新紀錄，已重新載入，請再操作一次',3200);
+    loadResIndex();
+    return false;
+  }
+  return true;
+}
+window.onIndexWriteResult=function(code, what){
+  if(code===0) return;
+  if(code===1) alert('錄影進行中，這次修改沒有寫入 index.json。請等錄影完成後再操作一次。');
+  else alert('index.json 寫入失敗（代碼 '+code+'），原檔未變動；備份在同資料夾 _backup/。');
+  loadResIndex();
+};
 function saveResIndex(){
+  if(!guardIndexWrite()) return false;
   const d=(document.getElementById('resDir').value||'~/Desktop/hisstw/recordings').trim();
   const clean=gResRaw.map(r=>{
     const c={...r};
@@ -1303,10 +1331,12 @@ function saveResIndex(){
   const txt='[\n'+clean.map(x=>'  '+JSON.stringify(x)).join(',\n')+'\n]\n';
   window.webkit?.messageHandlers?.ez2?.postMessage('saveIndex:'+d+'\n'+txt);
   setTimeout(loadResIndex, 120);
+  return true;
 }
 window.delResRow=function(rawIdx){
   const r=gResRaw[rawIdx];
   if(!r)return;
+  if(!guardIndexWrite())return;
   if(!confirm(`確定刪除「${r.q||r.k} (${(r.gl||'').toUpperCase()})」這筆紀錄嗎？（僅移除 index.json 紀錄）`))return;
   gResRaw.splice(rawIdx,1);
   saveResIndex();
@@ -1342,6 +1372,7 @@ window.openEditModal=function(rawIdx){
 document.getElementById('edCancel').onclick=()=>document.getElementById('editM').classList.remove('open');
 document.getElementById('btnAddRes').onclick=()=>openEditModal(-1);
 document.getElementById('btnCleanMissing').onclick=()=>{
+  if(!guardIndexWrite())return;
   const missCnt=gResRaw.filter(r=>r._missing).length;
   if(!missCnt)return;
   if(!confirm(`確定要一鍵移除 ${missCnt} 筆「檔案已遺失」的紀錄嗎？`))return;
@@ -1349,6 +1380,7 @@ document.getElementById('btnCleanMissing').onclick=()=>{
   saveResIndex();
 };
 document.getElementById('edSave').onclick=()=>{
+  if(!guardIndexWrite())return;
   const q=document.getElementById('edQ').value.trim();
   const domain=document.getElementById('edDomain').value.trim();
   if(!q||!domain){alert('請填寫關鍵字與網域');return;}
@@ -1387,6 +1419,14 @@ document.getElementById('edSave').onclick=()=>{
   document.getElementById('editM').classList.remove('open');
   saveResIndex();
 };
+// v2.9.34 P2-10: absolute position on the results list. New recordings store
+// abs_rank (counted from the real number of organic results on each earlier page);
+// old rows fall back to the (page-1)*10+rank estimate.
+function absRankOf(r){
+  if(!r||!(r.page>0)) return 0;
+  const a=parseInt(r.abs_rank,10);
+  return a>0?a:((r.page-1)*10+(parseInt(r.rank,10)||0));
+}
 function escH(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function populateResFilters(){
   const comps=[...new Set(gResRaw.map(r=>r.company||r.domain||'未指定'))].sort();
@@ -1438,6 +1478,7 @@ function computeLatestWithDelta(rows){
 window.toggleClientHidden=function(rawIdx){
   const r=gResRaw[rawIdx];
   if(!r) return;
+  if(!guardIndexWrite())return;
   const next=!r.client_hidden;
   const qk=(r.q||r.k||'').toLowerCase(), comp=(r.company||r.domain||'').toLowerCase(), gl=(r.gl||'').toLowerCase();
   gResRaw.forEach(x=>{
@@ -1450,50 +1491,59 @@ window.toggleClientHidden=function(rawIdx){
 };
 window.onMediaSlimmed=function(cnt, kb){
   const sz=kb>=1024?((kb/1024).toFixed(1)+' MB'):(kb+' KB');
-  showToast(`🗄️ 已清理 ${cnt} 支舊期重複 MP4（釋放 ${sz}），歷史曲線數據與截圖全數保留`);
+  showToast(`🗄️ 已把 ${cnt} 支舊期 MP4（共 ${sz}）搬到 _archive/，檔案沒有刪除，可隨時搬回`,3600);
   loadResIndex();
 };
+// v2.9.34 P0-2: 「瘦身」只歸檔（搬到 _archive/，不刪除），而且只處理 🟣(隱) 暫緩請款的列；
+// 客戶可見／請款中的列一律不動。每個關鍵字仍保留「最新一期＋歷史最佳名次」的 MP4。
 document.getElementById('btnSlimMedia').onclick=()=>{
+  if(!guardIndexWrite()) return;
   const byKey=new Map();
   gResRaw.forEach((r,idx)=>{
     const k=`${(r.company||r.domain||'').toLowerCase()}|${(r.domain||'').toLowerCase()}|${(r.gl||'').toLowerCase()}|${(r.q||r.k||'').toLowerCase()}`;
     if(!byKey.has(k)) byKey.set(k,[]);
     byKey.get(k).push({r,idx});
   });
-  const slimIndices=[], mp4ToDelete=[];
+  const slimIndices=[], mp4ToMove=[];
+  let skippedVisible=0;
   for(const arr of byKey.values()){
     if(arr.length<=1) continue;
     arr.sort((a,b)=>(a.r.recorded_at||'').localeCompare(b.r.recorded_at||''));
     const latestIdx=arr[arr.length-1].idx;
     let bestIdx=-1, bestAbs=999999;
     arr.forEach(it=>{
-      if(it.r.page>0){
-        const abs=(it.r.page-1)*10+it.r.rank;
+      if(it.r.page>0 && it.r.status!=='pending' && it.r.status!=='error'){
+        const abs=absRankOf(it.r);
         if(abs<bestAbs){bestAbs=abs;bestIdx=it.idx;}
       }
     });
     arr.forEach(it=>{
-      if(it.idx!==latestIdx && it.idx!==bestIdx && it.r.f){
+      if(it.idx!==latestIdx && it.idx!==bestIdx && it.r.f && !it.r._missing){
+        if(!it.r.client_hidden){skippedVisible++;return;}
         slimIndices.push(it.idx);
-        mp4ToDelete.push(it.r.f+'.mp4');
+        mp4ToMove.push(it.r.f+'.mp4');
       }
     });
   }
   if(!slimIndices.length){
-    showToast('✨ 目前所有 MP4 皆為「最新一期」或「歷史最佳名次」，無多餘舊影片需清理');
+    showToast(skippedVisible
+      ? `✨ 沒有可歸檔的影片：${skippedVisible} 支舊期 MP4 屬於客戶可見（未標 🟣隱）的列，一律保留不動`
+      : '✨ 目前所有 MP4 皆為「最新一期」或「歷史最佳名次」，無多餘舊影片需歸檔',3600);
     return;
   }
-  if(!confirm(`偵測到 ${slimIndices.length} 支較早期的重複 MP4 影片可瘦身歸檔。\n\n• 每個關鍵字會完整保留「最新一期」與「歷史最佳名次」的 MP4\n• 舊期紀錄的名次、日期數據與 WebP 截圖皆 100% 保留（歷史曲線圖不受影響）\n\n確定執行瘦身嗎？`)) return;
+  const list=[...new Set(mp4ToMove)];
+  const shown=list.slice(0,25).map(f=>'  • '+f).join('\n')+(list.length>25?`\n  …另 ${list.length-25} 支`:'');
+  if(!confirm(`將把下列 ${list.length} 支 🟣(隱) 列的舊期 MP4「搬到」同資料夾的 _archive/（不會刪除）：\n\n${shown}\n\n• 只處理已標 🟣(隱) 暫緩請款的列；客戶可見列${skippedVisible?`（${skippedVisible} 支）`:''}一律不動\n• 名次、日期數據與 WebP 截圖全數保留\n• index.json 會先備份到 _backup/\n\n確定執行嗎？`)) return;
   const slimSet=new Set(slimIndices);
   const clean=gResRaw.map((r,idx)=>{
     const c={...r};
-    if(slimSet.has(idx)){c.f='';c.mp4_kb=0;}
-    delete c._rawIdx;delete c._missing;delete c._missingFiles;delete c._delta;delete c._isNew;delete c._clientNoMedia;
+    if(slimSet.has(idx)){c.archived_f='_archive/'+c.f+'.mp4';c.f='';c.mp4_kb=0;}
+    delete c._rawIdx;delete c._missing;delete c._missingFiles;delete c._delta;delete c._isNew;delete c._clientNoMedia;delete c._attempt;
     return c;
   });
-  const dir=(document.getElementById('resDir').value||'~/Desktop/hisstw/recordings').trim();
+  const dir=(document.getElementById('resDir').value||document.getElementById('recDir').value||'').trim();
   const txt='[\n'+clean.map(x=>'  '+JSON.stringify(x)).join(',\n')+'\n]\n';
-  window.webkit?.messageHandlers?.ez2?.postMessage('slimOldMedia:'+dir+'\n'+JSON.stringify([...new Set(mp4ToDelete)])+'\n'+txt);
+  window.webkit?.messageHandlers?.ez2?.postMessage('slimOldMedia:'+dir+'\n'+JSON.stringify(list)+'\n'+txt);
 };
 function rankDeltaHtml(r, compact){
   if(r.page<=0 && !(r._delta<0)) return '';
