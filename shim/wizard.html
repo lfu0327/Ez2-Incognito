@@ -2629,8 +2629,8 @@ document.addEventListener('keydown',e=>{
 });
 document.getElementById('recDir').addEventListener('change',()=>{document.getElementById('resDir').value=document.getElementById('recDir').value.trim();});
 document.getElementById('btnLoad10').onclick=()=>{
-  document.getElementById('recCompany').value='清展科技';
-  document.getElementById('recDom').value='hisstw.com';
+  // v2.9.34 P2-12：不再寫死公司與網域；網域／公司沿用上次輸入，關鍵字可在 localStorage ez2_sample_kw 自訂
+  try{const kw=localStorage.getItem('ez2_sample_kw'); if(kw){document.getElementById('recQ').value=kw; return;}}catch(e){}
   document.getElementById('recQ').value=[
     'screen door sizes | au',
     'retractable screen door | us',
