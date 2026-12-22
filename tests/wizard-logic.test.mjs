@@ -20,8 +20,8 @@ const constSrc = (name) => {
   if (!m) throw new Error(`missing const ${name}`);
   return m[0];
 };
-const src = [constSrc('HL_AUTO'), ...['hlForGl', 'absRankOf', 'isDoneRec', 'computeLatestWithDelta', 'escJsQ', 'stampManualEdit'].map(fnSrc)].join('\n');
-const api = new Function(`${src}; return {hlForGl, absRankOf, isDoneRec, computeLatestWithDelta, escJsQ, stampManualEdit};`)();
+const src = [constSrc('HL_AUTO'), ...['hlForGl', 'absRankOf', 'isDoneRec', 'computeLatestWithDelta', 'escJsQ', 'stampManualEdit', 'csvCell', 'fileUrl'].map(fnSrc)].join('\n');
+const api = new Function(`${src}; return {hlForGl, absRankOf, isDoneRec, computeLatestWithDelta, escJsQ, stampManualEdit, csvCell, fileUrl};`)();
 
 let n = 0;
 const t = (name, fn) => { fn(); n++; };
@@ -89,5 +89,16 @@ t('note-only edit keeps measured fields; new file drops sha256', () => {
   assert.equal(nf.manual, true);
   const added = api.stampManualEdit({ q: 'n', gl: 'us', page: 1, rank: 1 }, {}, true);
   assert.equal(added.manual, true);
+});
+t('csv cells never start a formula', () => {
+  assert.equal(api.csvCell('=HYPERLINK("x")'), `"'=HYPERLINK(""x"")"`);
+  assert.equal(api.csvCell('+1'), `"'+1"`);
+  assert.equal(api.csvCell('@a'), `"'@a"`);
+  assert.equal(api.csvCell('normal'), '"normal"');
+  assert.equal(api.csvCell(-3), '"-3"'); // numbers stay numbers
+});
+t('file URLs encode each segment', () => {
+  assert.equal(api.fileUrl('/Users/a/Desktop/hisstw #1', 'k?x.mp4'), 'file:///Users/a/Desktop/hisstw%20%231/k%3Fx.mp4');
+  assert.equal(api.fileUrl('/Users/a/', '_archive/x.webp'), 'file:///Users/a/_archive/x.webp');
 });
 console.log(`wizard-logic: ${n} tests passed`);

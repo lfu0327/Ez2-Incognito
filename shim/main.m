@@ -11,6 +11,8 @@ extern void ez2_cleanup_session(void);
 extern void ez2_show_info(void);
 extern int ez2_is_recording(void);
 extern int ez2_write_index(const char *dir, const char *content);
+extern char *ez2_rec_logs_json(void);
+extern void ez2_free_string(char *p);
 
 static BOOL has_ffmpeg(void);
 
@@ -75,17 +77,27 @@ int ez2_get_chrome_bounds(int *ox, int *oy, int *ow, int *oh) {
     return 1;
 }
 
+// v2.9.35 L9: any text going into evaluateJavaScript is passed as a JSON string
+// literal (quotes, backslashes, newlines, U+2028/2029 all escaped).
+static NSString *ez2_js_string_literal(NSString *s) {
+    NSData *d = [NSJSONSerialization dataWithJSONObject:@[s ?: @""] options:0 error:nil];
+    NSString *arr = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
+    if (arr.length < 2) return @"\"\"";
+    NSString *lit = [arr substringWithRange:NSMakeRange(1, arr.length - 2)];
+    return [[lit stringByReplacingOccurrencesOfString:@"\u2028" withString:@"\\u2028"]
+                 stringByReplacingOccurrencesOfString:@"\u2029" withString:@"\\u2029"];
+}
+
 void ez2_rec_status(const char *msg) {
     if (!msg) return;
     NSString *str = [NSString stringWithUTF8String:msg];
+    if (!str) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if ([str containsString:@"真人驗證"]) {
             NSBeep();
         }
         if (!gWizWebView) return;
-        NSString *esc = [[str stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
-                         stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
-        NSString *js = [NSString stringWithFormat:@"if(window.onRecStatus)onRecStatus('%@');", esc];
+        NSString *js = [NSString stringWithFormat:@"if(window.onRecStatus)onRecStatus(%@);", ez2_js_string_literal(str)];
         [gWizWebView evaluateJavaScript:js completionHandler:nil];
     });
 }
@@ -316,19 +328,24 @@ static void ez2_notify_index_write(int code, NSString *what) {
                     [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://www.google.com/chrome/"]];
                 }
             }
+            NSString *lit = ez2_js_string_literal(qstr);
+            // v2.9.35 L10: reuse the open wizard window instead of opening a second one.
+            if (gWizWin && gWizWebView) {
+                [NSApp activateIgnoringOtherApps:YES];
+                [gWizWin makeKeyAndOrderFront:nil];
+                NSString *js = [NSString stringWithFormat:@"if(window.openRecordFromQuery)openRecordFromQuery(%@);", lit];
+                [gWizWebView evaluateJavaScript:js completionHandler:nil];
+                return;
+            }
             [self showSetupWizardWindow:authorized screenOk:screenOk expand:YES reason:@"由報告 HTML 帶入自動錄影"];
-            NSString *esc = [[qstr stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
-                             stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
-            self.pendingInitJS = [NSString stringWithFormat:@"if(window.initLaunchState)initLaunchState(%@,%@,'由報告 HTML 帶入自動錄影',%@);if(window.openRecordFromQuery)openRecordFromQuery('%@');",
+            self.pendingInitJS = [NSString stringWithFormat:@"if(window.initLaunchState)initLaunchState(%@,%@,'由報告 HTML 帶入自動錄影',%@);if(window.openRecordFromQuery)openRecordFromQuery(%@);",
                                   authorized ? @"true" : @"false",
                                   @"true",
                                   screenOk ? @"true" : @"false",
-                                  esc];
+                                  lit];
             return;
         }
-        if (!AXIsProcessTrusted()) {
-            prompt_accessibility_if_needed();
-        }
+        // v2.9.35 M4: plain search links no longer type keys, so no Accessibility prompt.
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
             const char *cUrl = [urlCopy UTF8String];
             ez2_handle_url(cUrl);
@@ -501,6 +518,16 @@ static void ez2_notify_index_write(int code, NSString *what) {
         ez2_start_auto_record([qstr UTF8String]);
     } else if ([body isEqualToString:@"stopRecord"]) {
         ez2_stop_auto_record();
+    } else if ([body isEqualToString:@"getDevLogs"]) {
+        // v2.9.35 M7: logs reach the wizard through the app, not the HTTP API.
+        char *c = ez2_rec_logs_json();
+        NSString *json = c ? [NSString stringWithUTF8String:c] : nil;
+        if (c) ez2_free_string(c);
+        if (!json) json = @"null";
+        json = [[json stringByReplacingOccurrencesOfString:@"\u2028" withString:@"\\u2028"]
+                      stringByReplacingOccurrencesOfString:@"\u2029" withString:@"\\u2029"];
+        NSString *js = [NSString stringWithFormat:@"if(window.onDevLogs)onDevLogs(%@);", json];
+        if (gWizWebView) [gWizWebView evaluateJavaScript:js completionHandler:nil];
     } else if ([body hasPrefix:@"loadIndex:"]) {
         NSString *dir = [[body substringFromIndex:[@"loadIndex:" length]] stringByExpandingTildeInPath];
         NSString *idxPath = [dir stringByAppendingPathComponent:@"index.json"];
@@ -573,6 +600,8 @@ static void ez2_notify_index_write(int code, NSString *what) {
             if (nl2.location != NSNotFound) {
                 NSString *filesJson = [rest substringToIndex:nl2.location];
                 NSString *html = [rest substringFromIndex:nl2.location + 1];
+                // v2.9.35 M10: copy/hash/zip off the main thread so the window never freezes.
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 NSData *fData = [filesJson dataUsingEncoding:NSUTF8StringEncoding];
                 NSArray *files = [NSJSONSerialization JSONObjectWithData:fData options:0 error:nil];
                 NSFileManager *fm = [NSFileManager defaultManager];
@@ -587,9 +616,14 @@ static void ez2_notify_index_write(int code, NSString *what) {
                 if ([files isKindOfClass:[NSArray class]]) {
                     for (id fn in files) {
                         if (![fn isKindOfClass:[NSString class]] || [(NSString *)fn length] == 0) continue;
-                        NSString *src = [dir stringByAppendingPathComponent:fn];
+                        // v2.9.35 L7: only plain relative paths inside the folder (no /abs, no ..).
+                        NSString *rel = (NSString *)fn;
+                        if ([rel isAbsolutePath] || [[rel pathComponents] containsObject:@".."]) continue;
+                        NSString *src = [dir stringByAppendingPathComponent:rel];
                         if ([fm fileExistsAtPath:src]) {
-                            [fm copyItemAtPath:src toPath:[stageDir stringByAppendingPathComponent:fn] error:nil];
+                            NSString *dst = [stageDir stringByAppendingPathComponent:rel];
+                            [fm createDirectoryAtPath:[dst stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+                            [fm copyItemAtPath:src toPath:dst error:nil];
                         }
                     }
                 }
@@ -624,13 +658,17 @@ static void ez2_notify_index_write(int code, NSString *what) {
                 [t setArguments:@[@"-c", @"-k", @"--keepParent", stageDir, zipPath]];
                 @try { [t launch]; [t waitUntilExit]; } @catch (NSException *e) {}
                 [fm removeItemAtPath:stageParent error:nil];
-                if ([fm fileExistsAtPath:zipPath]) {
-                    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:zipPath]]];
-                    if (gWizWebView) {
-                        NSString *js = [NSString stringWithFormat:@"if(window.onZipExported)onZipExported('%@');", zipName];
-                        [gWizWebView evaluateJavaScript:js completionHandler:nil];
+                BOOL made = [fm fileExistsAtPath:zipPath];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (made) {
+                        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:zipPath]]];
+                        if (gWizWebView) {
+                            NSString *js = [NSString stringWithFormat:@"if(window.onZipExported)onZipExported(%@);", ez2_js_string_literal(zipName)];
+                            [gWizWebView evaluateJavaScript:js completionHandler:nil];
+                        }
                     }
-                }
+                });
+                });
             }
         }
     } else if ([body hasPrefix:@"exportResults:"]) {
@@ -713,7 +751,10 @@ static void ez2_notify_index_write(int code, NSString *what) {
     } else if ([body hasPrefix:@"openIncognitoSerp:"]) {
         NSString *uStr = [[body substringFromIndex:[@"openIncognitoSerp:" length]] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSURL *u = [NSURL URLWithString:uStr];
-        if (u && [u.scheme isEqualToString:@"https"] && [u.host hasSuffix:@"google.com"]) {
+        // v2.9.35 L6: exactly google.com or a subdomain (evilgoogle.com is refused).
+        NSString *host = [u.host lowercaseString] ?: @"";
+        BOOL googleHost = [host isEqualToString:@"google.com"] || [host hasSuffix:@".google.com"];
+        if (u && [u.scheme isEqualToString:@"https"] && googleHost) {
             NSString *chromeBin = @"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
             if ([[NSFileManager defaultManager] fileExistsAtPath:chromeBin]) {
                 NSTask *t = [[NSTask alloc] init];
@@ -740,42 +781,92 @@ static void ez2_notify_index_write(int code, NSString *what) {
                     ez2_notify_index_write(1, @"slim");
                     return;
                 }
-                NSData *fData = [filesJson dataUsingEncoding:NSUTF8StringEncoding];
-                NSArray *files = [NSJSONSerialization JSONObjectWithData:fData options:0 error:nil];
-                NSFileManager *fm = [NSFileManager defaultManager];
-                NSString *archDir = [dir stringByAppendingPathComponent:@"_archive"];
-                [fm createDirectoryAtPath:archDir withIntermediateDirectories:YES attributes:nil error:nil];
-                unsigned long long freedBytes = 0;
-                NSUInteger delCnt = 0;
-                if ([files isKindOfClass:[NSArray class]]) {
+                // v2.9.35 M9/M10: decide each real destination first, write the index
+                // with those paths, then move; a failed move puts its row back.
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    NSArray *files = [NSJSONSerialization JSONObjectWithData:[filesJson dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+                    id parsed = [NSJSONSerialization JSONObjectWithData:[indexStr dataUsingEncoding:NSUTF8StringEncoding] options:NSJSONReadingMutableContainers error:nil];
+                    if (![files isKindOfClass:[NSArray class]] || ![parsed isKindOfClass:[NSArray class]]) {
+                        dispatch_async(dispatch_get_main_queue(), ^{ ez2_notify_index_write(2, @"slim"); });
+                        return;
+                    }
+                    NSMutableArray *rows = (NSMutableArray *)parsed;
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    NSString *archDir = [dir stringByAppendingPathComponent:@"_archive"];
+                    [fm createDirectoryAtPath:archDir withIntermediateDirectories:YES attributes:nil error:nil];
+                    NSMutableDictionary *destFor = [NSMutableDictionary dictionary];   // baseName -> dest name in _archive
+                    NSMutableSet *taken = [NSMutableSet set];
                     for (id fn in files) {
                         if (![fn isKindOfClass:[NSString class]]) continue;
                         NSString *baseName = [(NSString *)fn lastPathComponent];
                         if (![baseName hasSuffix:@".mp4"] || baseName.length < 5) continue;
-                        NSString *target = [dir stringByAppendingPathComponent:baseName];
-                        if ([fm fileExistsAtPath:target]) {
-                            NSDictionary *attrs = [fm attributesOfItemAtPath:target error:nil];
-                            unsigned long long sz = [attrs fileSize];
-                            NSString *dest = [archDir stringByAppendingPathComponent:baseName];
-                            if ([fm fileExistsAtPath:dest]) {
-                                NSString *stem = [baseName stringByDeletingPathExtension];
-                                dest = [archDir stringByAppendingPathComponent:
-                                        [NSString stringWithFormat:@"%@-%@.mp4", stem, [[[NSUUID UUID] UUIDString] substringToIndex:8]]];
-                            }
-                            if ([fm moveItemAtPath:target toPath:dest error:nil]) {
-                                freedBytes += sz;
-                                delCnt++;
+                        if (![fm fileExistsAtPath:[dir stringByAppendingPathComponent:baseName]]) continue;
+                        NSString *destName = baseName;
+                        if ([fm fileExistsAtPath:[archDir stringByAppendingPathComponent:destName]] || [taken containsObject:destName]) {
+                            destName = [NSString stringWithFormat:@"%@-%@.mp4", [baseName stringByDeletingPathExtension],
+                                        [[[NSUUID UUID] UUIDString] substringToIndex:8]];
+                        }
+                        [taken addObject:destName];
+                        destFor[baseName] = destName;
+                    }
+                    NSString *(^serialize)(void) = ^NSString *{
+                        NSMutableArray *lines = [NSMutableArray arrayWithCapacity:rows.count];
+                        for (id r in rows) {
+                            NSData *d = [NSJSONSerialization dataWithJSONObject:r options:NSJSONWritingWithoutEscapingSlashes error:nil];
+                            if (!d) return nil;
+                            [lines addObject:[@"  " stringByAppendingString:[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]]];
+                        }
+                        return lines.count ? [NSString stringWithFormat:@"[\n%@\n]\n", [lines componentsJoinedByString:@",\n"]] : @"[]\n";
+                    };
+                    // rows the wizard marked: f == "" and archived_f == "_archive/<baseName>"
+                    NSMutableDictionary *rowsFor = [NSMutableDictionary dictionary];   // baseName -> rows
+                    for (id r in rows) {
+                        if (![r isKindOfClass:[NSMutableDictionary class]]) continue;
+                        NSString *af = [r[@"archived_f"] isKindOfClass:[NSString class]] ? r[@"archived_f"] : nil;
+                        if (![af hasPrefix:@"_archive/"]) continue;
+                        NSString *bn = [af substringFromIndex:[@"_archive/" length]];
+                        if (!destFor[bn]) continue;
+                        r[@"archived_f"] = [@"_archive/" stringByAppendingString:destFor[bn]];
+                        if (!rowsFor[bn]) rowsFor[bn] = [NSMutableArray array];
+                        [rowsFor[bn] addObject:r];
+                    }
+                    NSString *txt = serialize();
+                    int rc = txt ? ez2_write_index([dir UTF8String], [txt UTF8String]) : 2;
+                    if (rc != 0) {
+                        dispatch_async(dispatch_get_main_queue(), ^{ ez2_notify_index_write(rc, @"slim"); });
+                        return;   // nothing moved
+                    }
+                    unsigned long long freedBytes = 0;
+                    NSUInteger moved = 0, failed = 0;
+                    for (NSString *bn in destFor) {
+                        NSString *src = [dir stringByAppendingPathComponent:bn];
+                        unsigned long long sz = [[fm attributesOfItemAtPath:src error:nil] fileSize];
+                        if ([fm moveItemAtPath:src toPath:[archDir stringByAppendingPathComponent:destFor[bn]] error:nil]) {
+                            freedBytes += sz;
+                            moved++;
+                        } else {
+                            failed++;
+                            for (NSMutableDictionary *r in rowsFor[bn] ?: @[]) {
+                                [r removeObjectForKey:@"archived_f"];
+                                r[@"f"] = [bn stringByDeletingPathExtension];
+                                r[@"mp4_kb"] = @(sz / 1024);
                             }
                         }
                     }
-                }
-                int rc = ez2_write_index([dir UTF8String], [indexStr UTF8String]);
-                if (rc != 0) ez2_notify_index_write(rc, @"slim");
-                unsigned long long freedKB = freedBytes / 1024;
-                if (gWizWebView) {
-                    NSString *js = [NSString stringWithFormat:@"if(window.onMediaSlimmed)onMediaSlimmed(%lu,%llu);", (unsigned long)delCnt, freedKB];
-                    [gWizWebView evaluateJavaScript:js completionHandler:nil];
-                }
+                    int rc2 = 0;
+                    if (failed) {
+                        NSString *txt2 = serialize();
+                        rc2 = txt2 ? ez2_write_index([dir UTF8String], [txt2 UTF8String]) : 2;
+                    }
+                    unsigned long long freedKB = freedBytes / 1024;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (rc2 != 0) ez2_notify_index_write(rc2, @"slim");
+                        if (gWizWebView) {
+                            NSString *js = [NSString stringWithFormat:@"if(window.onMediaSlimmed)onMediaSlimmed(%lu,%llu,%lu);", (unsigned long)moved, freedKB, (unsigned long)failed];
+                            [gWizWebView evaluateJavaScript:js completionHandler:nil];
+                        }
+                    });
+                });
             }
         }
     } else if ([body hasPrefix:@"copyText:"]) {

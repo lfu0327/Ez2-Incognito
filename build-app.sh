@@ -4,8 +4,25 @@ cd "$(dirname "$0")"
 
 APP_NAME="Ez2 無痕查看.app"
 OUT_DIR="$(pwd)/dist"
-APP_DIR="$OUT_DIR/$APP_NAME"
-rm -rf "$APP_DIR"
+FINAL_APP_DIR="$OUT_DIR/$APP_NAME"
+
+# v2.9.35 M16: find the signing identity BEFORE touching anything, and build into a
+# staging folder; the previous dist app is only replaced after a successful sign.
+SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application/{print $2; exit}')
+if [[ -z "$SIGN_ID" ]]; then
+  SIGN_ID=$(security find-identity -p codesigning 2>/dev/null | awk -F'"' '/Ez2LocalSign/{print $2; exit}')
+fi
+if [[ -z "$SIGN_ID" ]]; then
+  # v2.9.34: 不再退回 ad-hoc 簽章（-）。ad-hoc 每次重編簽章都會變，macOS 會把「輔助使用／螢幕錄製」權限當成新 App 而失效。
+  echo "ERROR: 找不到 Developer ID Application 或 Ez2LocalSign 簽章憑證，已停止（不會用 ad-hoc 簽章，dist 裡原本的 App 沒有動）。" >&2
+  echo "請先在「鑰匙圈存取」確認 Ez2LocalSign 憑證存在且可用於程式碼簽署，再重跑 ./build-app.sh。" >&2
+  exit 1
+fi
+
+mkdir -p "$OUT_DIR"
+STAGE_DIR="$(mktemp -d "$OUT_DIR/.staging.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+APP_DIR="$STAGE_DIR/$APP_NAME"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 echo "[1/4] Building Rust staticlibs (arm64 + x86_64)..."
@@ -55,7 +72,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>LSUIElement</key>
   <true/>
   <key>NSAppleEventsUsageDescription</key>
-  <string>Ez2 無痕查看需要控制 Google Chrome 與 System Events，以在開啟無痕首頁 2 秒後自動輸入關鍵字並按 Enter 搜尋。</string>
+  <string>Ez2 無痕查看會開啟 Google Chrome 無痕視窗進行搜尋。</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>Ez2 無痕查看需要螢幕錄製權限，才能於自動搜尋確認排名後錄製 Chrome 無痕視窗並存成 MP4。</string>
   <key>CFBundleURLTypes</key>
@@ -79,19 +96,11 @@ if [[ -f "shim/AppIcon.icns" ]]; then
 fi
 
 echo "[4/4] Signing and packaging zip..."
-SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application/{print $2; exit}')
-if [[ -z "$SIGN_ID" ]]; then
-  SIGN_ID=$(security find-identity -p codesigning 2>/dev/null | awk -F'"' '/Ez2LocalSign/{print $2; exit}')
-fi
-if [[ -n "$SIGN_ID" ]]; then
-  echo "Using persistent code signing identity: $SIGN_ID"
-  codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
-else
-  # v2.9.34: 不再退回 ad-hoc 簽章（-）。ad-hoc 每次重編簽章都會變，macOS 會把「輔助使用／螢幕錄製」權限當成新 App 而失效。
-  echo "ERROR: 找不到 Developer ID Application 或 Ez2LocalSign 簽章憑證，已停止打包（不會用 ad-hoc 簽章）。" >&2
-  echo "請先在「鑰匙圈存取」確認 Ez2LocalSign 憑證存在且可用於程式碼簽署，再重跑 ./build-app.sh。" >&2
-  exit 1
-fi
-ditto -c -k --keepParent "$APP_DIR" "$OUT_DIR/Ez2Incognito-macOS.zip"
-echo "Done: $APP_DIR"
+echo "Using persistent code signing identity: $SIGN_ID"
+codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
+rm -rf "$FINAL_APP_DIR"
+mv "$APP_DIR" "$FINAL_APP_DIR"
+ditto -c -k --keepParent "$FINAL_APP_DIR" "$OUT_DIR/Ez2Incognito-macOS.zip"
+echo "Done: $FINAL_APP_DIR"
 echo "Zip:  $OUT_DIR/Ez2Incognito-macOS.zip"
