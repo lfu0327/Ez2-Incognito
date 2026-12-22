@@ -1267,14 +1267,30 @@ window.onRecStatus=function(msg){
     recState.textContent=msg.startsWith('DONE:')?'完成':'已停止';
     if(pb && msg.startsWith('DONE:')){pb.style.width='100%';if(pt)pt.textContent='全部完成 (100%)';if(pe)pe.textContent='';}
     recLog.textContent+=msg.replace(/^(DONE:|ERR:)/,'')+'\n';
-    if(document.body.classList.contains('tab4')) loadResIndex();
+    if(document.body.classList.contains('tab4')) autoReloadRes();
   }else{
     recLog.textContent+=msg+'\n';
-    if(document.body.classList.contains('tab4')&&(msg.includes('✅')||msg.includes('前 ')||msg.includes('❌'))) loadResIndex();
+    if(document.body.classList.contains('tab4')&&(msg.includes('✅')||msg.includes('前 ')||msg.includes('❌'))) autoReloadRes();
   }
   recLog.scrollTop=recLog.scrollHeight;
 };
-window.addEventListener('focus',()=>{if(document.body.classList.contains('tab4'))loadResIndex();});
+window.addEventListener('focus',()=>{if(document.body.classList.contains('tab4'))autoReloadRes();});
+// v2.9.36 M7/S9: automatic reloads (window focus, batch progress) are debounced,
+// skipped by the app when index.json has not changed, and held while a dialog that
+// shows or edits rows is open; they run once the dialog closes.
+const RES_MODALS=['editM','issueM','kwHistM'];
+let gAutoReloadTimer=0, gReloadHeld=false;
+function resModalOpen(){return RES_MODALS.some(id=>document.getElementById(id)?.classList.contains('open'));}
+function autoReloadRes(){
+  if(resModalOpen()){gReloadHeld=true;return;}
+  clearTimeout(gAutoReloadTimer);
+  gAutoReloadTimer=setTimeout(()=>loadResIndex(false,false),400);
+}
+function releaseHeldReload(){
+  if(gReloadHeld&&!resModalOpen()){gReloadHeld=false;loadResIndex(false,true);}
+}
+new MutationObserver(()=>{if(gReloadHeld)setTimeout(releaseHeldReload,60);})
+  .observe(document.body,{subtree:true,attributes:true,attributeFilter:['class']});
 
 let gResRaw=[], gResAbsDir='', gToastTimer=0, gReloadManual=false, gResPage=1, gTblSort={k:'',dir:1};
 function showToast(msg, ms=2400){
@@ -1285,7 +1301,7 @@ function showToast(msg, ms=2400){
   clearTimeout(gToastTimer);
   gToastTimer=setTimeout(()=>el.classList.remove('on'),ms);
 }
-function loadResIndex(fromClick){
+function loadResIndex(fromClick, force){
   const d=(document.getElementById('resDir').value||document.getElementById('recDir').value||'~/Desktop/hisstw/recordings').trim();
   document.getElementById('resDir').value=d;
   if(fromClick){
@@ -1294,9 +1310,23 @@ function loadResIndex(fromClick){
     if(rp) rp.classList.add('on');
     if(rb){rb.disabled=true;rb.textContent='⏳ 載入中…';}
   }
-  window.webkit?.messageHandlers?.ez2?.postMessage('loadIndex:'+d);
+  // v2.9.36 M7: only an automatic reload may be skipped when the file is unchanged.
+  const auto=!fromClick&&force===false;
+  window.webkit?.messageHandlers?.ez2?.postMessage((auto?'loadIndexAuto:':'loadIndex:')+d);
 }
-window.onIndexLoaded=function(b64, dirB64){
+window.onIndexUnchanged=function(){gIdxStale=false;};
+// v2.9.36 H3/S1: rows are addressed by a stable id. Recorder rows carry `id`; older
+// rows get one the first time the list is saved. Until then a per-load key is used
+// and checked against the row's own fields before any change.
+function genRowId(){return 'u'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,8);}
+function rowSig(r){return [r.q||r.k||'',(r.gl||'').toLowerCase(),r.domain||'',r.recorded_at||'',r.f||'',r.status||''].join('\u0001');}
+function findRowIdx(uid,sig){
+  const i=gResRaw.findIndex(r=>r._uid===uid);
+  if(i<0) return -1;
+  if(sig!==undefined && !String(uid).startsWith('r')&&!String(uid).startsWith('u') && rowSig(gResRaw[i])!==sig) return -1;
+  return i;
+}
+window.onIndexLoaded=function(b64, dirB64, repaired){
   gIdxStale=false;
   // v2.9.35 F3: an index.json we can't parse must never look like "0 records" and
   // must block every write, otherwise the next save replaces the whole file.
@@ -1306,7 +1336,8 @@ window.onIndexLoaded=function(b64, dirB64){
     gResAbsDir=decodeURIComponent(escape(atob(dirB64)));
     const parsed=JSON.parse(txt);
     if(!Array.isArray(parsed)) throw new Error('index.json 不是陣列');
-    gResRaw=parsed.map((r,idx)=>({...r,_rawIdx:idx}));
+    gResRaw=parsed.map((r,idx)=>({...r,_rawIdx:idx,_uid:(r&&typeof r.id==='string'&&r.id)?r.id:('L'+idx)}));
+    if(repaired>0) showToast(`🩹 index.json 有 ${repaired} 筆含未跳脫的 Tab／控制字元，已自動修復顯示；下次存檔會寫回正確格式`,5200);
   }catch(e){
     gResRaw=[];
     gIdxBroken=true;
@@ -1358,7 +1389,7 @@ function guardIndexWrite(){
   }
   if(gIdxStale){
     showToast('🔄 錄影剛寫入新紀錄，已重新載入，請再操作一次',3200);
-    loadResIndex();
+    loadResIndex(false,true);
     return false;
   }
   return true;
@@ -1368,32 +1399,45 @@ window.onIndexWriteResult=function(code, what){
   if(code===1) alert('錄影進行中，這次修改沒有寫入 index.json。請等錄影完成後再操作一次。');
   else if(code===4) alert('這個資料夾不在允許寫入的範圍（預設 ~/Desktop/hisstw），index.json 沒有變動。要用其他資料夾，請把它加到 ~/Library/Application Support/Ez2Incognito/allowed-roots.txt。');
   else alert('index.json 寫入失敗（代碼 '+code+'），原檔未變動；備份在同資料夾 _backup/。');
-  loadResIndex();
+  loadResIndex(false,true);
 };
+function stripUiFields(r){
+  const c={};
+  for(const k of Object.keys(r||{})) if(!k.startsWith('_')) c[k]=r[k];
+  return c;
+}
 function saveResIndex(){
   if(!guardIndexWrite()) return false;
   const d=(document.getElementById('resDir').value||'~/Desktop/hisstw/recordings').trim();
+  // v2.9.36 M4: strip every UI-only field (all start with "_") and give rows
+  // without one a stable id (S1).
   const clean=gResRaw.map(r=>{
-    const c={...r};
-    delete c._rawIdx;delete c._missing;delete c._missingFiles;delete c._delta;delete c._isNew;
+    const c=stripUiFields(r);
+    if(typeof c.id!=='string'||!c.id) c.id=genRowId();
     return c;
   });
   const txt='[\n'+clean.map(x=>'  '+JSON.stringify(x)).join(',\n')+'\n]\n';
+  // v2.9.36 S2: never hand the app text that does not parse back to the same rows.
+  try{ if(JSON.parse(txt).length!==clean.length) throw new Error('row count'); }
+  catch(e){ alert('存檔前自我檢查失敗（'+(e&&e.message||e)+'），這次沒有寫入，原檔不變。'); return false; }
   window.webkit?.messageHandlers?.ez2?.postMessage('saveIndex:'+d+'\n'+txt);
-  setTimeout(loadResIndex, 120);
+  setTimeout(()=>loadResIndex(false,true), 120);
   return true;
 }
 window.delResRow=function(rawIdx){
   const r=gResRaw[rawIdx];
+  if(r&&r._rawIdx!==rawIdx){showToast('清單剛更新，請再點一次',2600);renderResults();return;}
   if(!r)return;
   if(!guardIndexWrite())return;
   if(!confirm(`確定刪除「${r.q||r.k} (${(r.gl||'').toUpperCase()})」這筆紀錄嗎？（僅移除 index.json 紀錄）`))return;
   gResRaw.splice(rawIdx,1);
   saveResIndex();
 };
-let gEditRawIdx=-1;
+let gEditRawIdx=-1, gEditUid='', gEditSig='';
 window.openEditModal=function(rawIdx){
   gEditRawIdx=rawIdx;
+  gEditUid=rawIdx>=0&&gResRaw[rawIdx]?gResRaw[rawIdx]._uid:'';
+  gEditSig=rawIdx>=0&&gResRaw[rawIdx]?rowSig(gResRaw[rawIdx]):'';
   const now=new Date(), pad=n=>String(n).padStart(2,'0');
   const defDate=`${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}`;
   const defTime=`${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
@@ -1450,6 +1494,17 @@ document.getElementById('edSave').onclick=()=>{
   const paa_cited=document.getElementById('edPaa').checked;
   const client_hidden=document.getElementById('edClientHidden').checked;
   const ai_cited=aio_cited||featured_snippet||paa_cited;
+  // v2.9.36 H3: find the row again by its id; the list may have been reloaded
+  // (a batch finished, window focus) since the dialog opened.
+  if(gEditRawIdx>=0){
+    const i=findRowIdx(gEditUid,gEditSig);
+    if(i<0){
+      alert('你正在編輯的這筆紀錄，在編輯期間已被更新或移除（例如批次剛完成）。\n為避免改到別筆，這次沒有存檔，請重新開啟編輯。');
+      document.getElementById('editM').classList.remove('open');
+      return;
+    }
+    gEditRawIdx=i;
+  }
   const old=gEditRawIdx>=0?gResRaw[gEditRawIdx]:{};
   const pLbl=status==='pending'?'⏳ 待錄製':(status==='error'?'❌ 失敗':(page>0?`${gl.toUpperCase()} 第${page}頁/${String(rank).padStart(2,'0')}名`:`${gl.toUpperCase()} 僅GEO/手動`));
   const rec={
@@ -1464,7 +1519,9 @@ document.getElementById('edSave').onclick=()=>{
     aio_cite_rank: old.aio_cite_rank||(aio_cited?1:0),
     featured_snippet,paa_cited,ai_cited,client_hidden
   };
-  delete rec._rawIdx;delete rec._missing;delete rec._missingFiles;delete rec._delta;delete rec._isNew;
+  for(const k of Object.keys(rec)) if(k.startsWith('_')) delete rec[k];
+  rec._uid=old._uid||'';
+  if(gEditRawIdx<0) rec.id=genRowId();
   stampManualEdit(rec,old,gEditRawIdx<0);
   if(gEditRawIdx>=0) gResRaw[gEditRawIdx]=rec; else gResRaw.push(rec);
   document.getElementById('editM').classList.remove('open');

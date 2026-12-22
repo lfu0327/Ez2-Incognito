@@ -13,6 +13,7 @@ extern int ez2_is_recording(void);
 extern int ez2_write_index(const char *dir, const char *content);
 extern char *ez2_rec_logs_json(void);
 extern void ez2_free_string(char *p);
+extern char *ez2_repair_index(const char *txt, int *fixed);
 
 static BOOL has_ffmpeg(void);
 
@@ -528,44 +529,83 @@ static void ez2_notify_index_write(int code, NSString *what) {
                       stringByReplacingOccurrencesOfString:@"\u2029" withString:@"\\u2029"];
         NSString *js = [NSString stringWithFormat:@"if(window.onDevLogs)onDevLogs(%@);", json];
         if (gWizWebView) [gWizWebView evaluateJavaScript:js completionHandler:nil];
-    } else if ([body hasPrefix:@"loadIndex:"]) {
-        NSString *dir = [[body substringFromIndex:[@"loadIndex:" length]] stringByExpandingTildeInPath];
-        NSString *idxPath = [dir stringByAppendingPathComponent:@"index.json"];
-        NSData *data = [NSData dataWithContentsOfFile:idxPath];
-        NSData *outData = data;
-        if (data) {
-            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if ([obj isKindOfClass:[NSArray class]]) {
-                NSFileManager *fm = [NSFileManager defaultManager];
-                NSMutableArray *enriched = [NSMutableArray arrayWithCapacity:[(NSArray *)obj count]];
-                for (id item in (NSArray *)obj) {
-                    if (![item isKindOfClass:[NSDictionary class]]) continue;
-                    NSMutableDictionary *d = [item mutableCopy];
-                    NSMutableArray *miss = [NSMutableArray array];
-                    NSString *f = [d[@"f"] isKindOfClass:[NSString class]] ? d[@"f"] : @"";
-                    NSString *cov = [d[@"cover"] isKindOfClass:[NSString class]] ? d[@"cover"] : @"";
-                    NSString *full = [d[@"full"] isKindOfClass:[NSString class]] ? d[@"full"] : @"";
-                    if (f.length > 0 && ![fm fileExistsAtPath:[dir stringByAppendingPathComponent:[f stringByAppendingString:@".mp4"]]]) {
-                        [miss addObject:[f stringByAppendingString:@".mp4"]];
-                    }
-                    if (cov.length > 0 && ![fm fileExistsAtPath:[dir stringByAppendingPathComponent:cov]]) {
-                        [miss addObject:cov];
-                    }
-                    if (full.length > 0 && ![fm fileExistsAtPath:[dir stringByAppendingPathComponent:full]]) {
-                        [miss addObject:full];
-                    }
-                    d[@"_missing"] = @(miss.count > 0);
-                    d[@"_missingFiles"] = miss;
-                    [enriched addObject:d];
+    } else if ([body hasPrefix:@"loadIndex:"] || [body hasPrefix:@"loadIndexAuto:"]) {
+        // v2.9.36 M7: read + file checks run off the main thread; an automatic
+        // reload (window focus, batch progress) is skipped when index.json has not
+        // changed since the last load. H1: rows with raw control characters written
+        // by older versions are repaired in memory so the list still opens.
+        BOOL autoLoad = [body hasPrefix:@"loadIndexAuto:"];
+        NSString *rawDir = [body substringFromIndex:(autoLoad ? [@"loadIndexAuto:" length] : [@"loadIndex:" length])];
+        NSString *dir = [rawDir stringByExpandingTildeInPath];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            static NSString *sLastSig = nil;
+            static NSObject *sSigLock = nil;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{ sSigLock = [NSObject new]; });
+            NSString *idxPath = [dir stringByAppendingPathComponent:@"index.json"];
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSDictionary *attr = [fm attributesOfItemAtPath:idxPath error:nil];
+            NSString *sig = [NSString stringWithFormat:@"%@|%.3f|%llu", dir,
+                             [attr.fileModificationDate timeIntervalSince1970], attr.fileSize];
+            @synchronized (sSigLock) {
+                if (autoLoad && sLastSig && [sLastSig isEqualToString:sig]) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (gWizWebView) [gWizWebView evaluateJavaScript:@"if(window.onIndexUnchanged)onIndexUnchanged();" completionHandler:nil];
+                    });
+                    return;
                 }
-                NSData *ser = [NSJSONSerialization dataWithJSONObject:enriched options:0 error:nil];
-                if (ser) outData = ser;
             }
-        }
-        NSString *b64 = outData ? [outData base64EncodedStringWithOptions:0] : @"W10=";
-        NSString *dirB64 = [[dir dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
-        NSString *js = [NSString stringWithFormat:@"if(window.onIndexLoaded)onIndexLoaded('%@','%@');", b64, dirB64];
-        if (gWizWebView) [gWizWebView evaluateJavaScript:js completionHandler:nil];
+            NSData *data = [NSData dataWithContentsOfFile:idxPath];
+            NSData *outData = data;
+            int repaired = 0;
+            if (data) {
+                id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if (!obj) {
+                    NSString *txt = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                    if (txt) {
+                        char *fixedC = ez2_repair_index([txt UTF8String], &repaired);
+                        if (fixedC) {
+                            NSData *fd = [[NSString stringWithUTF8String:fixedC] dataUsingEncoding:NSUTF8StringEncoding];
+                            ez2_free_string(fixedC);
+                            id obj2 = fd ? [NSJSONSerialization JSONObjectWithData:fd options:0 error:nil] : nil;
+                            if (obj2) { obj = obj2; outData = fd; } else { repaired = 0; }
+                        }
+                    }
+                }
+                if ([obj isKindOfClass:[NSArray class]]) {
+                    NSMutableArray *enriched = [NSMutableArray arrayWithCapacity:[(NSArray *)obj count]];
+                    for (id item in (NSArray *)obj) {
+                        if (![item isKindOfClass:[NSDictionary class]]) continue;
+                        NSMutableDictionary *d = [item mutableCopy];
+                        NSMutableArray *miss = [NSMutableArray array];
+                        NSString *f = [d[@"f"] isKindOfClass:[NSString class]] ? d[@"f"] : @"";
+                        NSString *cov = [d[@"cover"] isKindOfClass:[NSString class]] ? d[@"cover"] : @"";
+                        NSString *full = [d[@"full"] isKindOfClass:[NSString class]] ? d[@"full"] : @"";
+                        if (f.length > 0 && ![fm fileExistsAtPath:[dir stringByAppendingPathComponent:[f stringByAppendingString:@".mp4"]]]) {
+                            [miss addObject:[f stringByAppendingString:@".mp4"]];
+                        }
+                        if (cov.length > 0 && ![fm fileExistsAtPath:[dir stringByAppendingPathComponent:cov]]) {
+                            [miss addObject:cov];
+                        }
+                        if (full.length > 0 && ![fm fileExistsAtPath:[dir stringByAppendingPathComponent:full]]) {
+                            [miss addObject:full];
+                        }
+                        d[@"_missing"] = @(miss.count > 0);
+                        d[@"_missingFiles"] = miss;
+                        [enriched addObject:d];
+                    }
+                    NSData *ser = [NSJSONSerialization dataWithJSONObject:enriched options:0 error:nil];
+                    if (ser) outData = ser;
+                }
+            }
+            @synchronized (sSigLock) { sLastSig = sig; }
+            NSString *b64 = outData ? [outData base64EncodedStringWithOptions:0] : @"W10=";
+            NSString *dirB64 = [[dir dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
+            NSString *js = [NSString stringWithFormat:@"if(window.onIndexLoaded)onIndexLoaded('%@','%@',%d);", b64, dirB64, repaired];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (gWizWebView) [gWizWebView evaluateJavaScript:js completionHandler:nil];
+            });
+        });
     } else if ([body hasPrefix:@"revealFile:"]) {
         NSString *payload = [body substringFromIndex:[@"revealFile:" length]];
         NSRange nl = [payload rangeOfString:@"\n"];

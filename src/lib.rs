@@ -66,6 +66,9 @@ const HOST_JS: &str = r#"const ez2G=/(^|\.)google\.[a-z.]+$/;const ez2Host=u=>{t
 // HOST_JS_END
 
 /// "https://www.Example.com/en/" -> "example.com"; keeps only [a-z0-9.-].
+// v2.9.36 H2: readiness of the Google home page (see record_one_keyword).
+const HOME_READY_JS: &str = "(()=>{if(window.__ez2Old)return 'WAIT';const h=location.hostname;if(h.includes('consent.google'))return 'READY';if(location.pathname.startsWith('/sorry'))return 'READY';if(document.readyState!=='complete')return 'WAIT';if(!/(^|\\.)google\\./.test(h))return 'WAIT';if(location.pathname!=='/'&&location.pathname!=='/webhp')return 'WAIT';if(/[?&#]q=/.test(location.search+location.hash))return 'WAIT';return document.querySelector('textarea[name=q],input[name=q],#L2AGLb,#W0wltc,form[action*=\"consent\"]')?'READY':'WAIT';})()";
+
 fn normalize_domain(raw: &str) -> String {
     let t = raw.trim().to_lowercase();
     let t = t.trim_start_matches("https://").trim_start_matches("http://");
@@ -378,6 +381,11 @@ fn backup_index(out_dir: &PathBuf) {
 }
 
 fn write_index_atomic(out_dir: &PathBuf, content: &str) -> bool {
+    // v2.9.36 S2: never write a file JSON.parse would reject.
+    if !json_valid(content) {
+        log_rec("⚠️ 要寫入的 index.json 不是有效 JSON，已拒絕寫入（原檔未變動）");
+        return false;
+    }
     backup_index(out_dir);
     let idx_path = out_dir.join("index.json");
     let tmp = out_dir.join(format!(".index.json.tmp-{}", std::process::id()));
@@ -386,6 +394,10 @@ fn write_index_atomic(out_dir: &PathBuf, content: &str) -> bool {
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
         fs::rename(&tmp, &idx_path)?;
+        // v2.9.36 L12: make the rename itself durable.
+        if let Ok(d) = fs::File::open(out_dir) {
+            let _ = d.sync_all();
+        }
         Ok(())
     })();
     if ok.is_err() {
@@ -447,7 +459,10 @@ fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str
         if let Some(ws_path) = http_get_local(port, "/json/list").and_then(|j| extract_ws_path(&j)) {
             if let Some(mut cdp) = CdpWs::connect(port, &ws_path) {
                 send_status(&format!("{} 沿用乾淨無痕視窗前往 Google 首頁（{}）…", idx_label, gl.to_uppercase()));
-                let nav_js = format!("window.location.href='{}';'NAV'", home_url.replace('\\', "\\\\").replace('\'', "\\'"));
+                // v2.9.36 H2: mark the current (old) document first. The readiness check
+                // waits until this marker is gone, so an old results page can never be
+                // mistaken for the freshly loaded Google home page.
+                let nav_js = format!("window.__ez2Old=1;window.location.href='{}';'NAV'", js_sq(&home_url));
                 let _ = cdp.eval_js(&nav_js);
                 thread::sleep(Duration::from_millis(550));
                 return Ok(cdp);
@@ -993,11 +1008,8 @@ impl CdpWs {
     fn eval_js(&mut self, expr: &str) -> Option<String> {
         let id = self.next_id;
         self.next_id += 1;
-        let escaped = expr
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-            .replace('\r', "");
+        // v2.9.36 L1: full JSON escaping (control chars, U+2028/9), not just \\ " \\n.
+        let escaped = json_escape(expr);
         let cmd = format!(
             "{{\"id\":{},\"method\":\"Runtime.evaluate\",\"params\":{{\"expression\":\"{}\",\"returnByValue\":true}}}}",
             id, escaped
@@ -1232,6 +1244,8 @@ fn json_num(val: &str, key: &str) -> i64 {
         .unwrap_or(0)
 }
 
+// v2.9.36 H1: escape every control character, so a Tab or other control byte in
+// a keyword, title or URL can never produce a line JSON.parse rejects.
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -1239,11 +1253,56 @@ fn json_escape(s: &str) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
-            '\r' => {}
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
             _ => out.push(c),
         }
     }
     out
+}
+
+// v2.9.36 L1: text placed inside a single-quoted JS string literal.
+fn js_sq(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            '<' => out.push_str("\\x3c"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+// v2.9.36 H1: a pasted keyword line may carry Tabs (copied from a spreadsheet) or
+// other control characters. "keyword<Tab>US" becomes "keyword | US"; any other
+// control character becomes a space; runs of spaces collapse.
+fn clean_query_line(line: &str) -> String {
+    let mut s = line.to_string();
+    if s.contains('\t') && !s.contains('|') {
+        let cols: Vec<&str> = s.split('\t').map(str::trim).filter(|c| !c.is_empty()).collect();
+        if cols.len() >= 2 && normalize_gl(cols[cols.len() - 1]).is_some() {
+            s = format!("{} | {}", cols[..cols.len() - 1].join(" "), cols[cols.len() - 1]);
+        } else {
+            s = cols.join(" ");
+        }
+    }
+    let mapped: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    mapped.split(' ').filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -1392,6 +1451,248 @@ fn is_already_recorded(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, skip_
 /// v2.9.35 H4: index.json must be one JSON object per line between `[` and `]`.
 /// Anything else (pretty-printed JSON, a hand edit, a truncated file) is refused
 /// so a write can never silently drop the rows it can't see.
+// v2.9.36 S2: a small strict JSON checker (no external crates). Every row and
+// every whole index.json is checked before it is written, so a broken line can
+// never reach disk.
+fn json_valid(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    fn ws(b: &[u8], i: &mut usize) {
+        while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\n' | b'\r') {
+            *i += 1;
+        }
+    }
+    fn string(b: &[u8], i: &mut usize) -> bool {
+        if *i >= b.len() || b[*i] != b'"' {
+            return false;
+        }
+        *i += 1;
+        while *i < b.len() {
+            let c = b[*i];
+            if c == b'"' {
+                *i += 1;
+                return true;
+            }
+            if c < 0x20 {
+                return false;
+            }
+            if c == b'\\' {
+                *i += 1;
+                if *i >= b.len() {
+                    return false;
+                }
+                match b[*i] {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => *i += 1,
+                    b'u' => {
+                        if *i + 4 >= b.len() || !b[*i + 1..*i + 5].iter().all(|x| x.is_ascii_hexdigit()) {
+                            return false;
+                        }
+                        *i += 5;
+                    }
+                    _ => return false,
+                }
+                continue;
+            }
+            *i += 1;
+        }
+        false
+    }
+    fn value(b: &[u8], i: &mut usize, depth: u32) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        ws(b, i);
+        if *i >= b.len() {
+            return false;
+        }
+        match b[*i] {
+            b'"' => string(b, i),
+            b'{' => {
+                *i += 1;
+                ws(b, i);
+                if *i < b.len() && b[*i] == b'}' {
+                    *i += 1;
+                    return true;
+                }
+                loop {
+                    ws(b, i);
+                    if !string(b, i) {
+                        return false;
+                    }
+                    ws(b, i);
+                    if *i >= b.len() || b[*i] != b':' {
+                        return false;
+                    }
+                    *i += 1;
+                    if !value(b, i, depth + 1) {
+                        return false;
+                    }
+                    ws(b, i);
+                    if *i >= b.len() {
+                        return false;
+                    }
+                    if b[*i] == b',' {
+                        *i += 1;
+                        continue;
+                    }
+                    if b[*i] == b'}' {
+                        *i += 1;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            b'[' => {
+                *i += 1;
+                ws(b, i);
+                if *i < b.len() && b[*i] == b']' {
+                    *i += 1;
+                    return true;
+                }
+                loop {
+                    if !value(b, i, depth + 1) {
+                        return false;
+                    }
+                    ws(b, i);
+                    if *i >= b.len() {
+                        return false;
+                    }
+                    if b[*i] == b',' {
+                        *i += 1;
+                        continue;
+                    }
+                    if b[*i] == b']' {
+                        *i += 1;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            b't' => {
+                let ok = b[*i..].starts_with(b"true");
+                *i += 4;
+                ok
+            }
+            b'f' => {
+                let ok = b[*i..].starts_with(b"false");
+                *i += 5;
+                ok
+            }
+            b'n' => {
+                let ok = b[*i..].starts_with(b"null");
+                *i += 4;
+                ok
+            }
+            b'-' | b'0'..=b'9' => {
+                let st = *i;
+                if b[*i] == b'-' {
+                    *i += 1;
+                }
+                let ds = *i;
+                while *i < b.len() && b[*i].is_ascii_digit() {
+                    *i += 1;
+                }
+                if *i == ds || (b[ds] == b'0' && *i - ds > 1) {
+                    return false;
+                }
+                if *i < b.len() && b[*i] == b'.' {
+                    *i += 1;
+                    let f = *i;
+                    while *i < b.len() && b[*i].is_ascii_digit() {
+                        *i += 1;
+                    }
+                    if *i == f {
+                        return false;
+                    }
+                }
+                if *i < b.len() && (b[*i] == b'e' || b[*i] == b'E') {
+                    *i += 1;
+                    if *i < b.len() && (b[*i] == b'+' || b[*i] == b'-') {
+                        *i += 1;
+                    }
+                    let e = *i;
+                    while *i < b.len() && b[*i].is_ascii_digit() {
+                        *i += 1;
+                    }
+                    if *i == e {
+                        return false;
+                    }
+                }
+                *i > st
+            }
+            _ => false,
+        }
+    }
+    if !value(b, &mut i, 0) {
+        return false;
+    }
+    ws(b, &mut i);
+    i == b.len()
+}
+
+// v2.9.36 H1: rows written by v2.9.35 and earlier may hold a raw Tab or other
+// control byte inside a string. Escape those (only inside strings) so old rows
+// become valid JSON again instead of blocking every later write.
+fn repair_json_line(t: &str) -> String {
+    let mut out = String::with_capacity(t.len() + 8);
+    let mut in_str = false;
+    let mut esc = false;
+    for c in t.chars() {
+        if in_str {
+            if esc {
+                esc = false;
+                out.push(c);
+                continue;
+            }
+            match c {
+                '\\' => {
+                    esc = true;
+                    out.push(c);
+                }
+                '"' => {
+                    in_str = false;
+                    out.push(c);
+                }
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\n' => out.push_str("\\n"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                _ => out.push(c),
+            }
+        } else {
+            if c == '"' {
+                in_str = true;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+static ROW_SEQ: AtomicU32 = AtomicU32::new(0);
+// v2.9.36 H3/S1: every row written by the recorder gets a stable id, so the
+// wizard edits/deletes the row it showed you, not whatever sits at that position.
+fn new_row_id() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let n = ROW_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("r{}-{:x}-{}", ms, std::process::id(), n)
+}
+
+fn with_row_id(entry: &str) -> String {
+    if entry.contains("\"id\":\"") || !entry.starts_with('{') {
+        return entry.to_string();
+    }
+    let rest = entry[1..].trim_start();
+    if rest.starts_with('}') {
+        format!("{{\"id\":\"{}\"}}", new_row_id())
+    } else {
+        format!("{{\"id\":\"{}\",{}", new_row_id(), rest)
+    }
+}
+
 fn index_line_format_ok(content: &str) -> bool {
     let mut saw_open = false;
     for line in content.lines() {
@@ -1455,9 +1756,22 @@ fn upsert_task_json(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, entry_js
     let mut total_rows = 0usize;
     let mut dropped = 0usize;
     for line in existing.lines() {
-        let t = line.trim().trim_end_matches(',');
-        if t.starts_with('{') && t.ends_with('}') {
+        let t0 = line.trim().trim_end_matches(',');
+        if t0.starts_with('{') && t0.ends_with('}') {
             total_rows += 1;
+            let repaired;
+            let t: &str = if json_valid(t0) {
+                t0
+            } else {
+                repaired = repair_json_line(t0);
+                if !json_valid(&repaired) {
+                    let m = format!("INDEX_WRITE:index.json 第 {} 筆不是有效 JSON、也無法自動修復，為避免丟失紀錄已停止寫入；可到 _backup 找最近的備份", total_rows);
+                    log_rec(&m);
+                    return Err(m);
+                }
+                log_rec(&format!("🩹 index.json 第 {} 筆含未跳脫的控制字元，已自動修復", total_rows));
+                &repaired
+            };
             let is_same = t.contains(&q_pat) && t.contains(&gl_pat) && (!t.contains("\"domain\":\"") || t.contains(&dom_pat));
             if is_same && t.contains("\"client_hidden\":true") {
                 inherit_hidden = true;
@@ -1481,6 +1795,12 @@ fn upsert_task_json(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, entry_js
     } else {
         entry_json.to_string()
     };
+    let final_entry = with_row_id(&final_entry);
+    if !json_valid(&final_entry) {
+        let m = "INDEX_WRITE:這筆新紀錄組出來不是有效 JSON（程式錯誤），已停止寫入以保護 index.json".to_string();
+        log_rec(&format!("{}：{}", m, final_entry));
+        return Err(m);
+    }
     entries.push(final_entry);
     let new_content = format!("[\n  {}\n]\n", entries.join(",\n  "));
     if write_index_atomic(out_dir, &new_content) {
@@ -1557,14 +1877,21 @@ fn record_one_keyword(
 
     let mut cdp = ensure_live_chrome_cdp(&home_url, proxy, idx_label, gl)?;
 
-    // Wait for Google homepage (or consent.google.com) to finish loading before interacting
-    for _ in 0..20 {
-        if let Some(r) = cdp.eval_js("(document.readyState==='complete' && (!!document.querySelector('textarea[name=q],input[name=q],#L2AGLb,#W0wltc,form[action*=\"consent\"]') || location.hostname.includes('consent.google')))?'READY':'WAIT'") {
+    // Wait for Google homepage (or consent.google.com) to finish loading before interacting.
+    // v2.9.36 H2: the page must be a new document (no __ez2Old marker), on the home
+    // path with no q= in the address; an old results page never counts as ready.
+    let mut home_ready = false;
+    for _ in 0..48 {
+        if let Some(r) = cdp.eval_js(HOME_READY_JS) {
             if json_extract_value_str(&r).as_deref() == Some("READY") {
+                home_ready = true;
                 break;
             }
         }
         thread::sleep(Duration::from_millis(250));
+    }
+    if !home_ready {
+        return Err("HOME_NOT_READY:Google 首頁 12 秒內沒有載入完成（可能還停在上一筆的結果頁），為避免錄到舊頁，這筆記為錯誤".to_string());
     }
 
     // Dismiss Google Cookie consent popup/interstitial if shown (common in DE/GB)
@@ -1648,8 +1975,8 @@ fn record_one_keyword(
                 return Err("使用者手動停止".to_string());
             }
             built.push(ch);
-            let b_js = built.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', " ");
-            let c_js = ch.to_string().replace('\\', "\\\\").replace('\'', "\\'").replace('\n', " ");
+            let b_js = js_sq(&built);
+            let c_js = js_sq(&ch.to_string());
             let step_js = format!(
                 "(()=>{{const el=document.querySelector('textarea[name=q],input[name=q]');if(!el)return 'NO';el.focus();el.dispatchEvent(new KeyboardEvent('keydown',{{key:'{}',bubbles:true}}));el.value='{}';el.dispatchEvent(new InputEvent('input',{{data:'{}',inputType:'insertText',bubbles:true}}));el.dispatchEvent(new KeyboardEvent('keyup',{{key:'{}',bubbles:true}}));return 'OK';}})()",
                 c_js, b_js, c_js, c_js
@@ -1672,7 +1999,7 @@ fn record_one_keyword(
         String::new()
     };
     let submit_js = format!(
-        "(()=>{{const el=document.querySelector('textarea[name=q],input[name=q]');if(el){{el.dispatchEvent(new KeyboardEvent('keydown',{{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}}));const f=el.closest('form');if(f){{for(const[k,v]of[['gl','{}'],['hl','{}'],['pws','0']{}]){{let i=f.querySelector('input[name=\"'+k+'\"]');if(!i){{i=document.createElement('input');i.type='hidden';i.name=k;f.appendChild(i);}}i.value=v;}}if(f.requestSubmit)f.requestSubmit();else f.submit();return 'SUBMITTED';}}}}window.location.href='https://www.google.com/search?q={}&gl={}&hl={}&pws=0{}';return 'NAV';}})()",
+        "(()=>{{window.__ez2Sub=1;const el=document.querySelector('textarea[name=q],input[name=q]');if(el){{el.dispatchEvent(new KeyboardEvent('keydown',{{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}}));const f=el.closest('form');if(f){{for(const[k,v]of[['gl','{}'],['hl','{}'],['pws','0']{}]){{let i=f.querySelector('input[name=\"'+k+'\"]');if(!i){{i=document.createElement('input');i.type='hidden';i.name=k;f.appendChild(i);}}i.value=v;}}if(f.requestSubmit)f.requestSubmit();else f.submit();return 'SUBMITTED';}}}}window.location.href='https://www.google.com/search?q={}&gl={}&hl={}&pws=0{}';return 'NAV';}})()",
         gl,
         hl,
         uule_pair,
@@ -1686,7 +2013,8 @@ fn record_one_keyword(
         send_status(&format!("{} ⚠️ CDP 送出無回應", idx_label));
     }
     for _ in 0..28 {
-        if let Some(r) = cdp.eval_js("location.hostname.includes('consent.google')?'CONSENT':(((document.readyState==='complete' && document.querySelectorAll('#rso h3,#search h3,#captcha-form').length>0) || location.pathname.startsWith('/sorry'))?'SERP_OK':'WAIT')") {
+        // v2.9.36 H2: results count only on the new document (no __ez2Sub marker).
+        if let Some(r) = cdp.eval_js("window.__ez2Sub?'WAIT':(location.hostname.includes('consent.google')?'CONSENT':(((document.readyState==='complete' && /[?&]q=/.test(location.search) && document.querySelectorAll('#rso h3,#search h3,#captcha-form').length>0) || location.pathname.startsWith('/sorry'))?'SERP_OK':'WAIT'))") {
             let v = json_extract_value_str(&r);
             if v.as_deref() == Some("CONSENT") {
                 let _ = cdp.eval_js(consent_js);
@@ -2129,7 +2457,7 @@ fn auto_record_inner(query_str: &str) {
     let q_raw = params.get("q").cloned().unwrap_or_default();
     let queries: Vec<String> = q_raw
         .lines()
-        .map(|s| s.trim().to_string())
+        .map(clean_query_line)
         .filter(|s| !s.is_empty())
         .collect();
     let company = params.get("company").cloned().unwrap_or_default().trim().to_string();
@@ -2483,8 +2811,55 @@ pub extern "C" fn ez2_rec_logs_json() -> *mut c_char {
     CString::new(rec_logs_json().replace('\0', "")).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
+// v2.9.36 H1: text-level repair used when loading index.json in the app. Every
+// row line that is not valid JSON but becomes valid after escaping control
+// characters inside its strings is fixed; `fixed` receives how many were fixed.
+fn repair_index_text(txt: &str) -> (String, i32) {
+    let mut n = 0;
+    let mut out = String::with_capacity(txt.len() + 16);
+    for line in txt.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        let t = body.trim();
+        let core = t.trim_end_matches(',');
+        if core.starts_with('{') && core.ends_with('}') && !json_valid(core) {
+            let r = repair_json_line(core);
+            if json_valid(&r) {
+                n += 1;
+                let lead = &body[..body.len() - body.trim_start().len()];
+                let comma = if t.ends_with(',') { "," } else { "" };
+                out.push_str(lead);
+                out.push_str(&r);
+                out.push_str(comma);
+                out.push_str(nl);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    (out, n)
+}
+
 /// # Safety
-/// `p` must come from ez2_rec_logs_json (or be null).
+/// `txt` must be a valid NUL-terminated string; `fixed` may be null. Free the
+/// result with ez2_free_string.
+#[no_mangle]
+pub unsafe extern "C" fn ez2_repair_index(txt: *const c_char, fixed: *mut i32) -> *mut c_char {
+    if txt.is_null() {
+        return std::ptr::null_mut();
+    }
+    let s = unsafe { CStr::from_ptr(txt) }.to_string_lossy().to_string();
+    let (out, n) = repair_index_text(&s);
+    if !fixed.is_null() {
+        unsafe { *fixed = n };
+    }
+    CString::new(out.replace('\0', "")).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `p` must come from ez2_rec_logs_json / ez2_repair_index (or be null).
 #[no_mangle]
 pub unsafe extern "C" fn ez2_free_string(p: *mut c_char) {
     if !p.is_null() {
@@ -3033,5 +3408,68 @@ mod tests {
             assert!(r.starts_with("HTTP/1.1 200"), "{}", r);
             REC_CANCEL.store(false, Ordering::Relaxed);
         });
+    }
+
+    // v2.9.36 H1: every control character in a keyword / title round-trips as valid JSON.
+    #[test]
+    fn json_escape_control_chars_valid() {
+        let nasty = "a\tb\u{8}c\u{c}d\u{1}e\u{1f}f\"g\\h\ni\rj\u{2028}k\u{7f}l";
+        let row = format!("{{\"q\":\"{}\",\"page\":1}}", json_escape(nasty));
+        assert!(json_valid(&row), "{}", row);
+        assert!(!row.contains('\t'));
+        let doc = format!("[\n  {}\n]\n", row);
+        assert!(json_valid(&doc));
+        assert!(!json_valid("{\"q\":\"a\tb\"}"));
+        assert!(!json_valid("{\"q\":\"x\",}"));
+        assert!(!json_valid("[\n  {\"a\":1},\n]"));
+        assert!(json_valid("[]"));
+        assert!(json_valid("{\"a\":[1,-2.5e3,true,false,null,{\"b\":\"\\u00e9\"}]}"));
+    }
+
+    #[test]
+    fn clean_query_line_handles_tabs() {
+        assert_eq!(clean_query_line("sliding door\tUS"), "sliding door | US");
+        assert_eq!(clean_query_line("a\tb\tc"), "a b c");
+        assert_eq!(clean_query_line("  x \u{1}  y | de "), "x y | de");
+        assert_eq!(clean_query_line("kw | tw\tnote"), "kw | tw note");
+        assert_eq!(clean_query_line("kw\tgb\t"), "kw | gb");
+    }
+
+    #[test]
+    fn js_sq_is_safe() {
+        let s = js_sq("a'b\\c\nd\u{2028}</script>\t");
+        assert!(!s.contains('\n') && !s.contains('\t') && !s.contains("</"));
+        assert!(s.contains("\\'") && s.contains("\\\\"));
+    }
+
+    // v2.9.36 H1: rows written by older versions with a raw Tab are repaired, not lost.
+    #[test]
+    fn repair_old_rows_with_raw_tab() {
+        let old = "[\n  {\"q\":\"a\tb\",\"gl\":\"tw\"},\n  {\"q\":\"ok\",\"gl\":\"de\"}\n]\n";
+        assert!(!json_valid(old));
+        let (fixed, n) = repair_index_text(old);
+        assert_eq!(n, 1);
+        assert!(json_valid(&fixed), "{}", fixed);
+        assert!(fixed.contains("\"a\\tb\""));
+        with_fake_home(|home| {
+            let dir = home.join("Desktop/hisstw/rec-repair");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("index.json"), old).unwrap();
+            upsert_task_json(&dir, "c\td", "us", "example.com", &format!("{{\"status\":\"done\",\"q\":\"{}\",\"gl\":\"us\"}}", json_escape("c\td"))).unwrap();
+            let txt = fs::read_to_string(dir.join("index.json")).unwrap();
+            assert!(json_valid(&txt), "{}", txt);
+            assert_eq!(txt.matches("\"gl\":").count(), 3);
+        });
+    }
+
+    // v2.9.36 H3/S1: recorder rows get a stable, unique id.
+    #[test]
+    fn rows_get_stable_ids() {
+        let a = with_row_id("{\"status\":\"done\"}");
+        let b = with_row_id("{\"status\":\"done\"}");
+        assert!(a.starts_with("{\"id\":\"r") && json_valid(&a), "{}", a);
+        assert_ne!(a, b);
+        assert_eq!(with_row_id(&a), a);
+        assert_eq!(with_row_id("{}").matches("\"id\"").count(), 1);
     }
 }

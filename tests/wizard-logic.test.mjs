@@ -101,4 +101,25 @@ t('file URLs encode each segment', () => {
   assert.equal(api.fileUrl('/Users/a/Desktop/hisstw #1', 'k?x.mp4'), 'file:///Users/a/Desktop/hisstw%20%231/k%3Fx.mp4');
   assert.equal(api.fileUrl('/Users/a/', '_archive/x.webp'), 'file:///Users/a/_archive/x.webp');
 });
+// v2.9.36 H3/M4/S1: rows are found by stable id; UI-only fields never reach disk.
+const rowApi = new Function(`let gResRaw=[]; ${['rowSig', 'findRowIdx', 'stripUiFields', 'genRowId'].map(fnSrc).join('\n')}; return {set:(a)=>{gResRaw=a;}, rowSig, findRowIdx, stripUiFields, genRowId};`)();
+t('edit finds the same row after a reload', () => {
+  const a = { _uid: 'r1-a-0', q: 'x', gl: 'tw' }, b = { _uid: 'r1-a-1', q: 'y', gl: 'us' };
+  rowApi.set([a, b]);
+  const sig = rowApi.rowSig(b);
+  rowApi.set([{ _uid: 'r0-z-0', q: 'new', gl: 'de' }, a, b]); // a batch added a row in front
+  assert.equal(rowApi.findRowIdx('r1-a-1', sig), 2);
+  // legacy rows (no id) are checked against their own fields
+  rowApi.set([{ _uid: 'L0', q: 'old', gl: 'tw', recorded_at: '1' }]);
+  const lsig = rowApi.rowSig({ q: 'old', gl: 'tw', recorded_at: '1' });
+  assert.equal(rowApi.findRowIdx('L0', lsig), 0);
+  rowApi.set([{ _uid: 'L0', q: 'other', gl: 'tw', recorded_at: '2' }]);
+  assert.equal(rowApi.findRowIdx('L0', lsig), -1);
+  assert.equal(rowApi.findRowIdx('r9-gone-0', ''), -1);
+});
+t('UI-only fields are stripped before saving', () => {
+  const c = rowApi.stripUiFields({ q: 'k', _khLbl: 'x', _rawIdx: 3, _uid: 'L3', _attempt: {}, _anything: 1, id: 'r1' });
+  assert.deepEqual(c, { q: 'k', id: 'r1' });
+  assert.match(rowApi.genRowId(), /^u[a-z0-9]+-[a-z0-9]+$/);
+});
 console.log(`wizard-logic: ${n} tests passed`);
