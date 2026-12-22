@@ -202,6 +202,19 @@ body.tab4 .res-box{display:block!important}
 .kh-legs{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .kh-leg{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:11px;font-weight:600}
 .kh-leg i{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
+.kh-csw{padding:2px 8px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--muted);font-size:10.8px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:4px;transition:all .14s}
+.kh-csw:hover{border-color:#f59e0b;color:var(--ink)}
+.kh-csw.on{border-color:color-mix(in srgb,#f59e0b 58%,var(--line));background:color-mix(in srgb,#f59e0b 14%,var(--card));color:var(--ink)}
+.kh-comp-bar{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin:0 0 7px;padding:5px 7px;border-radius:8px;background:color-mix(in srgb,var(--card) 75%,var(--bg));border:1px dashed var(--line)}
+.kh-cchip{display:inline-flex;align-items:center;gap:4px;padding:2px 7px 2px 3px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:10.5px;font-weight:700;cursor:pointer;transition:all .14s;user-select:none}
+.kh-cchip:hover,.kh-cchip.hl{border-color:var(--cc,#f59e0b);box-shadow:0 2px 8px rgba(0,0,0,.16);transform:translateY(-1px)}
+.kh-cchip.off{opacity:.42;text-decoration:line-through;filter:grayscale(.7)}
+.kh-cchip .cdash{width:10px;height:0;border-top:2px dashed var(--cc,#f59e0b);display:inline-block}
+.kh-cgrp{transition:opacity .15s}
+.kh-cgrp.dim{opacity:.16}
+.kh-cgrp.hl{opacity:1}
+.kh-cgrp.hl .kh-cpath{stroke-width:2.9!important;stroke-dasharray:none!important;stroke-opacity:1!important}
+.kh-cgrp.hl .kh-cdot{r:5.2px}
 .kh-xsw{display:inline-flex;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:var(--card)}
 .kh-xsw button{border:none;background:transparent;color:var(--muted);font-size:10.5px;font-weight:700;padding:3px 8px;cursor:pointer}
 .kh-xsw button.on{background:#0891b2;color:#fff}
@@ -230,7 +243,28 @@ body.tab4 .res-box{display:block!important}
 .kw-land{display:inline-block;max-width:330px;font-size:10.8px;color:var(--muted);text-decoration:none;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom;transition:color .12s}
 .kw-land:hover{color:#0891b2;text-decoration:underline}
 .rcard .kw-land{max-width:100%}
-.url-warn{display:inline-flex;align-items:center;padding:0 5px;border-radius:4px;font-size:10px;font-weight:700;background:color-mix(in srgb,#f59e0b 18%,var(--bg));border:1px solid color-mix(in srgb,#f59e0b 48%,var(--line));color:#d97706;cursor:help;white-space:nowrap}
+.url-warn{display:inline-flex;align-items:center;justify-content:center;padding:0 4px;border-radius:4px;font-size:10px;font-weight:700;background:color-mix(in srgb,#f59e0b 18%,var(--bg));border:1px solid color-mix(in srgb,#f59e0b 48%,var(--line));color:#d97706;cursor:help;white-space:nowrap;line-height:1.35}
+.comp-icons{display:inline-flex;align-items:center;vertical-align:middle;padding:1px 4px 1px 6px;border-radius:999px;border:1px solid transparent;cursor:pointer;transition:background .14s,border-color .14s;flex-shrink:0}
+.comp-icons:hover{background:color-mix(in srgb,#0891b2 12%,var(--bg));border-color:color-mix(in srgb,#0891b2 38%,var(--line))}
+.c-ico{width:16px;height:16px;border-radius:50%;background:var(--card);border:1.5px solid var(--line);display:inline-flex;align-items:center;justify-content:center;overflow:hidden;margin-left:-4px;position:relative;flex-shrink:0;box-shadow:0 1px 3px rgba(0,0,0,.16)}
+.comp-icons .c-ico:first-child{margin-left:-2px}
+.c-ico.sm{width:14px;height:14px;margin-left:0;border-width:1px}
+.c-ico img{width:100%;height:100%;object-fit:cover;display:block;border-radius:50%}
+.c-ico b{width:100%;height:100%;align-items:center;justify-content:center;font-size:8.5px;font-weight:800;color:#fff;background:var(--cbg,#64748b);line-height:1}
+.c-more{font-size:9.5px;font-weight:800;color:var(--muted);margin-left:3px;line-height:1}
+.comp-pop{position:fixed;z-index:1160;width:min(326px,92vw);padding:10px 11px;border-radius:11px;background:var(--card);color:var(--ink);border:1.5px solid color-mix(in srgb,#f59e0b 62%,var(--line));box-shadow:0 16px 38px rgba(0,0,0,.38);font-size:11.5px;line-height:1.4;opacity:0;visibility:hidden;pointer-events:none;transform:translate3d(0,8px,0) scale(.98);transition:opacity .18s cubic-bezier(.16,1,.3,1),transform .2s cubic-bezier(.16,1,.3,1),visibility 0s linear .2s}
+.comp-pop.open{opacity:1;visibility:visible;pointer-events:auto;transform:translate3d(0,0,0) scale(1);transition:opacity .18s cubic-bezier(.16,1,.3,1),transform .2s cubic-bezier(.16,1,.3,1),visibility 0s linear 0s}
+.cp-list{display:flex;flex-direction:column;gap:3px;margin-top:7px;max-height:228px;overflow:auto}
+.cp-row{display:flex;align-items:center;justify-content:space-between;gap:7px;padding:4px 6px;border-radius:6px;background:var(--bg);border:1px solid transparent;font-size:11px}
+.cp-row:hover{border-color:var(--line)}
+.cp-row.self{background:color-mix(in srgb,#0891b2 13%,var(--bg));border-color:color-mix(in srgb,#0891b2 45%,var(--line));font-weight:800;color:#0891b2}
+.cp-rk{min-width:26px;text-align:center;padding:1px 5px;border-radius:4px;font-size:10px;font-weight:800;background:color-mix(in srgb,var(--line) 55%,transparent);color:var(--ink)}
+.cp-rk.top3{background:color-mix(in srgb,#f59e0b 24%,var(--bg));color:#d97706}
+.cp-row.self .cp-rk{background:#0891b2;color:#fff}
+.cp-host{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:inherit;text-decoration:none}
+.cp-host:hover{text-decoration:underline;color:#0891b2}
+.cp-ft{margin-top:8px;width:100%;padding:5px 8px;border-radius:7px;border:1px solid color-mix(in srgb,#0891b2 45%,var(--line));background:color-mix(in srgb,#0891b2 11%,var(--bg));color:#0891b2;font-size:11px;font-weight:800;cursor:pointer;text-align:center;transition:all .14s}
+.cp-ft:hover{background:#0891b2;border-color:#0891b2;color:#fff}
 .rb-hide{background:color-mix(in srgb,#7c3aed 16%,var(--bg));color:#7c3aed;border:1px solid color-mix(in srgb,#7c3aed 42%,var(--line));font-weight:800}
 .kw-chip.hid{border-color:color-mix(in srgb,#7c3aed 55%,var(--line));color:#7c3aed;background:color-mix(in srgb,#7c3aed 14%,var(--bg))}
 .kw-chip.hid:hover{background:#7c3aed;border-color:#7c3aed;color:#fff}
@@ -337,7 +371,7 @@ body.client-mode .internal-only{display:none!important}
   <div class="status-bar">
     <div class="status-pill">
       <span>Ez2 無痕查看</span>
-      <small id="verTag" style="font-size:11.5px;opacity:.75;font-weight:600;user-select:none">v2.9.31</small>
+      <small id="verTag" style="font-size:11.5px;opacity:.75;font-weight:600;user-select:none">v2.9.32</small>
       <span id="authBadge" class="badge-wait">檢查中</span>
     </div>
     <div style="display:flex;align-items:center;gap:10px">
@@ -521,7 +555,7 @@ body.client-mode .internal-only{display:none!important}
   </div>
   <div id="wizMain">
   <div class="hd">
-    <h2>Mac「Ez2 無痕查看」首次安裝教學 <small style="font-size:11.5px;opacity:.7;font-weight:600">v2.9.31</small></h2>
+    <h2>Mac「Ez2 無痕查看」首次安裝教學 <small style="font-size:11.5px;opacity:.7;font-weight:600">v2.9.32</small></h2>
     <span id="prog" style="font-size:12.5px;color:var(--muted)">0／6 已確認</span>
   </div>
   <div id="wizTrustBar" class="trust-bar">
@@ -583,7 +617,7 @@ body.client-mode .internal-only{display:none!important}
 </div>
 
 <div class="edit-m" id="kwHistM">
-  <div class="edit-card" style="width:min(780px,96vw)">
+  <div class="edit-card" style="width:min(820px,96vw)">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
       <div>
         <h3 id="khTtl" style="margin:0;font-size:15.5px">關鍵字歷史紀錄</h3>
@@ -604,6 +638,7 @@ body.client-mode .internal-only{display:none!important}
 
 <div class="ez-toast" id="ezToast"></div>
 <div class="serp-pop" id="serpPop"></div>
+<div class="comp-pop" id="compPop"></div>
 <datalist id="cityDatalist"></datalist>
 <div class="edit-m" id="devLogM">
   <div class="edit-card" style="width:min(740px,95vw)">
@@ -624,7 +659,7 @@ body.client-mode .internal-only{display:none!important}
       <pre id="devHandoffPre" style="margin:8px 0 0;padding:10px;border-radius:6px;background:#050910;color:#cbd5e1;font-family:ui-monospace,Menlo,monospace;font-size:11px;line-height:1.6;max-height:36vh;overflow:auto;white-space:pre-wrap">【1. 核心架構、原始碼與本機部署位置】
 • Rust 引擎：/Users/andyimkt/ez2-incognito-rs/src/lib.rs（本機 Git 版控已啟用）
   - 同批次共用乾淨無痕 Chrome Session (LIVE_CHROME，大幅降低冷啟動與 google_sorry 觸發率；遇到驗證保留視窗供真人親手驗證後續跑)
-  - 搜尋框游標閃爍停頓 2 秒 → 真人節奏逐字敲入關鍵字 → 停頓按 Enter；順手零額外請求擷取同頁前 3 名競爭對手網域 (top_competitors) 與進榜著陸頁 (target_url)
+  - 搜尋框游標閃爍停頓 2 秒 → 真人節奏逐字敲入關鍵字 → 停頓按 Enter；順手零額外請求掃描首頁前 8 名競爭對手網域 (top_competitors) 與進榜著陸頁 (target_url)
   - WebP 壓縮 (首圖 + -full.webp 全頁) 與 ffmpeg MP4 壓縮 (CRF 28, ~95% 省空間)；本機 HTTP API：127.0.0.1:19527 (/health, /status, /record, /stop)
 • macOS 原生外殼：/Users/andyimkt/ez2-incognito-rs/shim/main.m
   - WKWebView + WKUIDelegate + openUrl: / openIncognitoSerp: / copyText: / slimOldMedia: (舊期重複 MP4 一鍵瘦身歸檔) + 結束時 ez2_cleanup_session()
@@ -634,7 +669,7 @@ body.client-mode .internal-only{display:none!important}
   - 全域 暗/亮 模式 (localStorage: ez2_theme)；連點左上版號 (#verTag) 3 下開啟本「開發與系統 Log」彩蛋視窗
   - Tab 1~2：首次教學 6 步驟 + 前置固定憑證/雙權限即時重檢 + 移除授權二次安裝
   - Tab 3：自動錄影控制台 (10國 35+ 城市 UULE 預設+依國別動態下拉+任意手打區域/Proxy/續跑未完成/僅留進榜/批次進度條與預估剩餘時間 ETA)
-  - Tab 4：預設明細表格、🟣(隱) 分期請款儲備開關 (一鍵雙出老闆對內版 vs 客戶請款版：可選完全隱藏或僅隱去影片)、著陸頁錯配/複製後綴黃燈診斷、同頁前 3 競品顯示、SEO名次與US(01)膠囊 hover 1 秒緩升無痕搜尋查看卡、歷史時間軸平滑三次貝茲曲線圖、舊期 MP4 瘦身、匯出 HTML / 交付包 ZIP
+  - Tab 4：預設明細表格、🟣(隱) 分期請款儲備開關 (一鍵雙出老闆對內版 vs 客戶請款版：可選完全隱藏或僅隱去影片)、著陸頁錯配/複製後綴黃燈診斷、首頁競爭對手僅以對應網站 Icon 疊放並於 Hover 時展開排行對照卡 (#compPop)、SEO名次與US(01)膠囊 hover 1 秒緩升無痕搜尋查看卡、歷史時間軸多競爭對手＋我方平滑三次貝茲曲線圖 (支援圖例 Hover 單獨高亮與點擊開關特定競品曲線)、舊期 MP4 瘦身、匯出 HTML / 交付包 ZIP
 • 實際運行與必同步部署位置（只編譯 dist/ 不會更新使用者正在開的 App！）：
   - 主程式運行位置：/Users/andyimkt/Applications/Ez2 無痕查看.app（LaunchServices URL Scheme 與 :19527 服務所在）
   - 專案資料夾副本：/Users/andyimkt/Desktop/hisstw/Ez2 無痕查看.app 與 Ez2Incognito-macOS.zip
@@ -725,7 +760,7 @@ window.enterDockMode=function(){
   dockBlinkOn=true;
   cur=1;
   render();
-  document.querySelector('.hd h2').textContent='邊看邊設定 v2.9.31（懸浮）';
+  document.querySelector('.hd h2').textContent='邊看邊設定 v2.9.32（懸浮）';
   prog.textContent='對照步驟 2→6';
   go.disabled=false;
   go.classList.remove('locked');
@@ -749,6 +784,7 @@ const accToggle=document.getElementById('accToggle'), accLbl=document.getElement
 const authBadge=document.getElementById('authBadge'), verNote=document.getElementById('verNote');
 const btnTheme=document.getElementById('btnTheme');
 const DEV_CHANGELOG=[
+  '[v2.9.32] 競爭對手升級【僅顯示對應網站 Icon、Hover 展開首頁競品排行卡】＋ 歷史時間軸彈窗繪入【多競爭對手平滑走勢曲線與互動圖例對照】（Rust 引擎擴充掃描首頁前 8 名競品）',
   '[v2.9.31] 六大升級一次到位：① 內建 🟣(隱) 分期請款儲備開關（一鍵雙出對內版/客戶請款版）② 同批次共用乾淨無痕視窗＋跳驗證保留視窗供真人親手過關 ③ 搜尋框停 2 秒＋真人節奏逐字輸入按 Enter ④ 順手擷取同頁前 3 競爭對手網域 ⑤ 著陸頁網址複製後綴／語系錯配自動黃燈診斷 ⑥ 本機 Git 版控保護＋舊期重複 MP4 一鍵瘦身',
   '[v2.9.30] 區域 (UULE) 全面升級【預設代表城市＋依國別動態下拉＋自由手打】（1秒緩升查看卡即時更新搜尋網址、Tab3 自動錄影、編輯彈窗與匯出 HTML 同步支援 35+ 城市與任意自訂區域）',
   '[v2.9.29] SEO名次與國別膠囊 AU(xx) Hover 1 秒平滑緩升【無痕搜尋對應頁查看卡】＋ 關鍵字下方新增【Google 帶入的進榜官網頁面】點擊開啟連結（Rust 引擎自動擷取著陸頁網址＋匯出 HTML 同步支援）',
@@ -1773,6 +1809,51 @@ function resolveTopCompetitors(r){
   }
   return '';
 }
+const COMP_PALETTE=['#f59e0b','#ec4899','#8b5cf6','#10b981','#f97316','#6366f1','#14b8a6','#e11d48'];
+function compBrandColor(host){
+  const s=String(host||'').toLowerCase();
+  let h=0;
+  for(let i=0;i<s.length;i++) h=((h<<5)-h+s.charCodeAt(i))|0;
+  return COMP_PALETTE[Math.abs(h)%COMP_PALETTE.length];
+}
+function compFaviconUrl(host){
+  return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(String(host||'').trim())}&sz=32`;
+}
+function compIconBadgeHtml(host, extraCls){
+  const clean=String(host||'').trim().toLowerCase();
+  const ch=(clean.replace(/^[0-9]+/,'')[0]||clean[0]||'?').toUpperCase();
+  const col=compBrandColor(clean);
+  return `<span class="c-ico${extraCls?' '+extraCls:''}" style="--cbg:${col}"><img src="${escH(compFaviconUrl(clean))}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'"><b style="display:none">${escH(ch)}</b></span>`;
+}
+function parseCompetitorsStr(str, selfDom){
+  const raw=String(str||'').trim();
+  if(!raw) return [];
+  const selfClean=String(selfDom||'').toLowerCase().replace(/^https?:\/\/(www\.)?/,'').replace(/\/.*$/,'');
+  const byHost=new Map();
+  const re=/#(\d+)\s+([a-z0-9.-]+\.[a-z]{2,})/gi;
+  let m;
+  while((m=re.exec(raw))!==null){
+    const rank=parseInt(m[1],10);
+    const host=m[2].toLowerCase().replace(/^www\./,'');
+    if(!rank || !host) continue;
+    if(selfClean && (host===selfClean || host.endsWith('.'+selfClean))) continue;
+    const prev=byHost.get(host);
+    if(!prev || rank<prev.rank) byHost.set(host,{rank,host});
+  }
+  return [...byHost.values()].sort((a,b)=>a.rank-b.rank);
+}
+function compIconsStackHtml(r, maxIcons){
+  const compTxt=resolveTopCompetitors(r);
+  const all=parseCompetitorsStr(compTxt, r?.domain);
+  if(!all.length) return '';
+  const p1=all.filter(c=>c.rank<=10);
+  const list=p1.length?p1:all;
+  const lim=maxIcons||5;
+  const shown=list.slice(0,lim);
+  const rest=list.length-shown.length;
+  const glUp=escH((r.gl||'').toUpperCase());
+  return `<span class="comp-icons internal-only" data-comp-idx="${r._rawIdx}" onclick="event.stopPropagation();hideCompPop();openKwHistory(${r._rawIdx},'${glUp}')">${shown.map(c=>compIconBadgeHtml(c.host,'')).join('')}${rest>0?`<span class="c-more">+${rest}</span>`:''}</span>`;
+}
 function diagnoseLandingUrl(r){
   if(!r || !(r.page>0)) return '';
   const info=resolveLandingInfo(r);
@@ -1798,21 +1879,112 @@ function diagnoseLandingUrl(r){
 }
 function kwLandingHtml(r){
   const info=resolveLandingInfo(r);
-  const compTxt=resolveTopCompetitors(r);
-  if(!info && !compTxt) return '';
+  const iconsHtml=compIconsStackHtml(r,5);
+  if(!info && !iconsHtml) return '';
   let h='<div class="kw-land-wrap">';
   if(info){
     const tip=`點擊開啟 Google 帶入的官網頁面\n${info.title?info.title+'\n':''}${info.url}`;
     h+=`<a class="kw-land" href="${escH(info.url)}" title="${escH(tip)}" onclick="event.preventDefault();event.stopPropagation();openExternalUrl('${escJsQ(info.url)}')">↪ ${escH(info.label)}</a>`;
     const warn=diagnoseLandingUrl(r);
-    if(warn) h+=`<span class="url-warn internal-only" title="⚠️ SEO 著陸頁診斷：${escH(warn)}">⚠️ 網址待檢</span>`;
+    if(warn) h+=`<span class="url-warn internal-only" title="⚠️ SEO 著陸頁診斷：${escH(warn)}">⚠️</span>`;
   }
-  if(compTxt){
-    h+=`<span class="url-warn internal-only" style="background:transparent;border-color:var(--line);color:var(--muted);font-weight:600" title="當期同頁排在前面的競爭網域：${escH(compTxt)}">🏆 ${escH(compTxt.split(' · ').slice(0,2).join(' · '))}</span>`;
-  }
+  h+=iconsHtml;
   h+='</div>';
   return h;
 }
+let gCompShowT=0, gCompHideT=0, gCompCurEl=null;
+function hideCompPop(){
+  clearTimeout(gCompShowT);clearTimeout(gCompHideT);
+  gCompCurEl=null;
+  const pop=document.getElementById('compPop');
+  if(pop) pop.classList.remove('open');
+}
+function showCompPop(anchorEl, rawIdx){
+  const r=gResRaw[rawIdx], pop=document.getElementById('compPop');
+  if(!r||!pop||!anchorEl) return;
+  hideSerpPop();
+  let compTxt=r.top_competitors||'';
+  let isFallbackSnap=false;
+  if(!compTxt){
+    compTxt=resolveTopCompetitors(r);
+    isFallbackSnap=!!compTxt;
+  }
+  const parsed=parseCompetitorsStr(compTxt, r.domain);
+  if(!parsed.length) return;
+  const p1=parsed.filter(c=>c.rank<=10);
+  const shownList=p1.length?p1:parsed;
+  const isP1Mode=p1.length>0;
+  const glUp=(r.gl||'').toUpperCase();
+  const meta=GL_META[glUp]||{n:glUp,f:'🌐'};
+  const selfDom=(r.domain||'hisstw.com').replace(/^https?:\/\/(www\.)?/i,'').replace(/\/.*$/,'');
+  const selfAbs=r.page>0?((r.page-1)*10+r.rank):0;
+  const entries=shownList.map(c=>({rank:c.rank,host:c.host,isSelf:false}));
+  if(selfAbs>0 && (!isP1Mode || selfAbs<=10)){
+    entries.push({rank:selfAbs,host:selfDom,isSelf:true});
+  }
+  entries.sort((a,b)=>a.rank-b.rank || (b.isSelf?1:-1));
+  const extraSelf=(selfAbs>10 && isP1Mode)?`<div class="cp-row self" style="margin-top:3px"><span class="cp-rk">#${selfAbs}</span>${compIconBadgeHtml(selfDom,'sm')}<span class="cp-host">★ ${escH(r.company||selfDom)}（我方 P${r.page}#${r.rank}）</span></div>`:'';
+  const rowsHtml=entries.map(it=>{
+    if(it.isSelf){
+      return `<div class="cp-row self"><span class="cp-rk">#${it.rank}</span>${compIconBadgeHtml(it.host,'sm')}<span class="cp-host">★ ${escH(r.company||it.host)} (${escH(it.host)})</span></div>`;
+    }
+    const u=`https://${it.host}`;
+    return `<div class="cp-row"><span class="cp-rk ${it.rank<=3?'top3':''}">#${it.rank}</span>${compIconBadgeHtml(it.host,'sm')}<a class="cp-host" href="${escH(u)}" title="點擊開啟 ${escH(u)}" onclick="event.preventDefault();hideCompPop();openExternalUrl('${escJsQ(u)}')">${escH(it.host)}</a></div>`;
+  }).join('')+extraSelf;
+  pop.innerHTML=`<div class="sp-hd"><span>⚔️ ${meta.f} ${escH(glUp)} ${isP1Mode?'第 1 頁競爭對手':'同頁競爭對手'}</span><span style="font-size:10.5px;color:var(--muted);font-weight:700">${shownList.length} 家${isFallbackSnap?' · 近期快照':''}</span></div>`+
+    `<div class="sp-sub">🔍 <b>${escH(r.q||r.k||'')}</b></div>`+
+    `<div class="cp-list">${rowsHtml}</div>`+
+    `<button type="button" class="cp-ft" onclick="hideCompPop();openKwHistory(${r._rawIdx},'${escH(glUp)}')">📈 點開查看我方 vs 競爭對手曲線圖</button>`;
+  const rect=anchorEl.getBoundingClientRect();
+  const cardW=Math.min(326, window.innerWidth*0.92);
+  let left=rect.left+(rect.width/2)-(cardW/2);
+  left=Math.max(12, Math.min(window.innerWidth-cardW-12, left));
+  pop.style.left=Math.round(left)+'px';
+  if(rect.top>260){
+    pop.style.top='auto';
+    pop.style.bottom=Math.round(window.innerHeight-rect.top+7)+'px';
+  }else{
+    pop.style.bottom='auto';
+    pop.style.top=Math.round(rect.bottom+7)+'px';
+  }
+  requestAnimationFrame(()=>pop.classList.add('open'));
+}
+(()=>{
+  const pop=document.getElementById('compPop');
+  if(!pop) return;
+  document.addEventListener('mouseover',e=>{
+    const t=e.target.closest&&e.target.closest('[data-comp-idx]');
+    if(t){
+      clearTimeout(gCompHideT);
+      const idx=parseInt(t.getAttribute('data-comp-idx'),10);
+      if(isNaN(idx)) return;
+      if(gCompCurEl===t && pop.classList.contains('open')) return;
+      clearTimeout(gCompShowT);
+      gCompCurEl=t;
+      gCompShowT=setTimeout(()=>showCompPop(t,idx),110);
+    }else if(e.target.closest&&e.target.closest('#compPop')){
+      clearTimeout(gCompHideT);
+    }
+  });
+  document.addEventListener('mouseout',e=>{
+    const fromBadge=e.target.closest&&e.target.closest('[data-comp-idx]');
+    const fromPop=e.target.closest&&e.target.closest('#compPop');
+    const rel=e.relatedTarget;
+    if(fromBadge && (!rel || (!fromBadge.contains(rel) && !(rel.closest&&rel.closest('#compPop'))))){
+      clearTimeout(gCompShowT);
+      if(pop.classList.contains('open')) gCompHideT=setTimeout(hideCompPop,200);
+    }else if(fromPop && (!rel || !pop.contains(rel))){
+      gCompHideT=setTimeout(hideCompPop,180);
+    }
+  });
+  document.addEventListener('mousedown',e=>{
+    if(pop.classList.contains('open') && !pop.contains(e.target) && !(e.target.closest&&e.target.closest('[data-comp-idx]'))) hideCompPop();
+  });
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape' && pop.classList.contains('open')) hideCompPop();
+  });
+  window.addEventListener('scroll',e=>{if(pop.classList.contains('open')&&!pop.contains(e.target))hideCompPop();},true);
+})();
 let gSerpShowT=0, gSerpHideT=0, gSerpCurEl=null, gSerpCurIdx=-1, gSerpLocked=false;
 const gSerpRegMem={};
 function hideSerpPop(){
@@ -2067,7 +2239,7 @@ document.getElementById('btnRerunFiltered').onclick=()=>{
   showToast(`🚀 已帶入 ${rows.length} 筆關鍵字至 Tab 3${gScOk?'，準備自動錄影…':'（請先確認錄影權限）'}`);
   if(gScOk) setTimeout(()=>document.getElementById('btnStartRec').click(), 250);
 };
-let gKhState={comp:'',dom:'',q:'',gl:'ALL',xMode:'even',picks:[]};
+let gKhState={comp:'',dom:'',q:'',gl:'ALL',xMode:'even',showComp:true,hiddenComps:{},hlComp:'',picks:[]};
 window.openKwHistory=function(rawIdx, initGl){
   const r=gResRaw[rawIdx];
   if(!r)return;
@@ -2077,13 +2249,66 @@ window.openKwHistory=function(rawIdx, initGl){
     q:(r.q||r.k||''),
     gl:(initGl||'ALL').toUpperCase(),
     xMode:gKhState.xMode||'even',
+    showComp:gKhState.showComp!==false,
+    hiddenComps:{},
+    hlComp:'',
     picks:[]
   };
   renderKwHistory();
   document.getElementById('kwHistM').classList.add('open');
 };
-window.setKhGl=g=>{gKhState.gl=g;gKhState.picks=[];renderKwHistory();};
+window.setKhGl=g=>{gKhState.gl=g;gKhState.picks=[];gKhState.hlComp='';renderKwHistory();};
 window.setKhXMode=m=>{gKhState.xMode=m;renderKwHistory();};
+window.toggleKhAllComp=()=>{gKhState.showComp=!gKhState.showComp;gKhState.hlComp='';renderKwHistory();};
+window.toggleKhOneComp=host=>{
+  if(!host) return;
+  if(gKhState.hiddenComps[host]) delete gKhState.hiddenComps[host];
+  else gKhState.hiddenComps[host]=true;
+  gKhState.hlComp='';
+  renderKwHistory();
+};
+window.hlKhComp=function(host,on){
+  const grps=document.querySelectorAll('#khChart .kh-cgrp');
+  const chips=document.querySelectorAll('#khChart .kh-cchip');
+  grps.forEach(el=>{
+    const h=el.getAttribute('data-chost');
+    el.classList.toggle('hl', !!(on && h===host));
+    el.classList.toggle('dim', !!(on && h!==host));
+  });
+  chips.forEach(el=>{
+    el.classList.toggle('hl', !!(on && el.getAttribute('data-chost')===host));
+  });
+};
+window.hoverKhCompPt=function(host,compRank,rawIdx,col,xPct,yPct){
+  hlKhComp(host,true);
+  hlKhNode(rawIdx,true);
+  const r=gResRaw[rawIdx], tip=document.getElementById('khTip');
+  if(!r||!tip) return;
+  const g=(r.gl||'').toUpperCase();
+  const selfAbs=r.page>0?((r.page-1)*10+r.rank):0;
+  let diffTxt='';
+  if(selfAbs>0){
+    const gap=selfAbs-compRank;
+    diffTxt=gap>0?`同期我方 #${selfAbs}（<span style="color:#fcd34d">領先我方 ${gap} 名</span>）`:(gap<0?`同期我方 #${selfAbs}（<span style="color:#4ade80">我方領先 ${Math.abs(gap)} 名</span>）`:`同期我方並列 #${selfAbs}`);
+  }else{
+    diffTxt='同期我方：未進前 N 頁';
+  }
+  const pg=Math.floor((compRank-1)/10)+1, rk=((compRank-1)%10)+1;
+  tip.innerHTML=`<div style="color:#94a3b8;font-size:10px">🕒 ${escH(r.recorded_at||r.date||'')} · ${escH(g)} 競爭對手</div>`+
+    `<div style="display:flex;align-items:center;gap:5px;font-weight:800;margin:3px 0">${compIconBadgeHtml(host,'sm')}<span style="color:${escH(col)}">${escH(host)}</span> · 第 ${pg} 頁 #${rk}（總排 #${compRank}）</div>`+
+    `<div style="color:#cbd5e1;font-size:10.5px">${diffTxt} · <span style="color:#38bdf8">點擊開網站</span></div>`;
+  const clampedX=Math.min(84,Math.max(16,xPct));
+  tip.style.left=clampedX+'%';
+  tip.style.top=yPct+'%';
+  tip.classList.toggle('below',yPct<34);
+  tip.style.display='block';
+};
+window.leaveKhCompPt=function(host,rawIdx){
+  hlKhComp(host,false);
+  hlKhNode(rawIdx,false);
+  const tip=document.getElementById('khTip');
+  if(tip) tip.style.display='none';
+};
 function parseKhTs(r){
   const s=String(r.recorded_at||((r.date||'')+' '+(r.time||'00:00:00'))).trim().replace(' ','T');
   const t=Date.parse(s);
@@ -2222,14 +2447,42 @@ function renderKwHistory(){
     }
     prevByGl.set(g,x);
   }
-  // Interactive Smooth Time-History Curve Chart
+  // Interactive Smooth Time-History Curve Chart (Our Brand + Page-1 Top Competitors)
   const chartEl=document.getElementById('khChart');
+  const clientMode=document.getElementById('chkClientMode')?.checked;
   if(viewRows.length>=1){
-    const W=730, H=214, padL=50, plotL=72, plotR=W-38, padR=20, padT=24, rankBotY=134, unrankY=158, axisY=170;
     const byG=new Map();
     viewRows.forEach((x,idx)=>{const g=(x.gl||'').toUpperCase();if(!byG.has(g))byG.set(g,[]);byG.get(g).push({x,idx});});
-    const colors=['#0891b2','#7c3aed','#16a34a','#ea580c','#db2777'];
+    const colors=['#0891b2','#0284c7','#16a34a','#ea580c','#db2777'];
+    const compCurveColors=['#f59e0b','#ec4899','#8b5cf6','#10b981','#f97316','#6366f1'];
     const n=viewRows.length;
+
+    // Extract Page-1 / top competitor series for the active country (or latest country in ALL mode)
+    const compGl=(gKhState.gl!=='ALL'?gKhState.gl:((viewRows[n-1]?.gl||'').toUpperCase()));
+    const compMap=new Map();
+    if(!clientMode){
+      const latestViewIdx=viewRows.reduce((acc,r,idx)=>((r.gl||'').toUpperCase()===compGl?idx:acc),-1);
+      viewRows.forEach((r,idx)=>{
+        if((r.gl||'').toUpperCase()!==compGl || !r.top_competitors) return;
+        const parsed=parseCompetitorsStr(r.top_competitors, gKhState.dom||r.domain);
+        parsed.forEach(c=>{
+          let entry=compMap.get(c.host);
+          if(!entry){entry={host:c.host,pts:[],bestRank:c.rank,latestRank:c.rank,inLatest:false};compMap.set(c.host,entry);}
+          entry.pts.push({idx,r,rank:c.rank});
+          if(c.rank<entry.bestRank) entry.bestRank=c.rank;
+          entry.latestRank=c.rank;
+          if(idx===latestViewIdx) entry.inLatest=true;
+        });
+      });
+    }
+    const topCompSeries=[...compMap.values()]
+      .sort((a,b)=>(Number(b.inLatest)-Number(a.inLatest))||(b.pts.length-a.pts.length)||(a.bestRank-b.bestRank))
+      .slice(0,6)
+      .map((s,k)=>({...s,col:compCurveColors[k%compCurveColors.length],cid:'khCpClip_'+k}));
+    const visibleComps=(gKhState.showComp && !clientMode)?topCompSeries.filter(s=>!gKhState.hiddenComps[s.host]):[];
+    const hasRightLane=visibleComps.length>0;
+
+    const W=760, H=236, padL=48, plotL=66, plotR=hasRightLane?(W-134):(W-36), gridR=hasRightLane?(plotR+10):(W-20), padT=24, rankBotY=150, unrankY=175, axisY=188;
     const tsList=viewRows.map(parseKhTs);
     const tMin=Math.min(...tsList), tMax=Math.max(...tsList);
     const useTime=(gKhState.xMode==='time' && n>1 && tMax>tMin);
@@ -2239,6 +2492,7 @@ function renderKwHistory(){
       return plotL+(i*(plotR-plotL))/(n-1);
     });
     const rankedVals=viewRows.filter(r=>r.page>0).map(r=>(r.page-1)*10+r.rank);
+    visibleComps.forEach(s=>s.pts.forEach(pt=>rankedVals.push(pt.rank)));
     const maxRanked=rankedVals.length?Math.max(...rankedVals):10;
     const maxScale=maxRanked<=10?10:(maxRanked<=20?20:Math.max(30,Math.ceil(maxRanked/10)*10));
     const yTicks=maxScale===10?[1,3,5,8,10]:(maxScale===20?[1,5,10,15,20]:[1,10,20,maxScale]);
@@ -2247,7 +2501,7 @@ function renderKwHistory(){
     const years=new Set(viewRows.map(r=>(r.date||r.recorded_at||'').slice(0,4)).filter(Boolean));
     const multiYear=years.size>1;
 
-    // Header legend + time span + X-mode switch
+    // Header legend + competitor toggle + time span + X-mode switch
     let legHtml='', lci=0;
     const anyGeo=viewRows.some(r=>r.aio_cited||r.ai_cited||r.featured_snippet||r.paa_cited);
     for(const [g,pts] of byG.entries()){
@@ -2264,40 +2518,50 @@ function renderKwHistory(){
         }else if(firstP.page===0&&lastP.page>0) netHtml=' <b style="color:#16a34a">▲進榜</b>';
         else if(firstP.page>0&&lastP.page===0) netHtml=' <b style="color:#e11d48">▼掉出</b>';
       }
-      legHtml+=`<span class="kh-leg"><i style="background:${col}"></i><b>${escH(g)}</b> 最佳 ${best} · 最新 ${lastR}${netHtml}</span>`;
+      legHtml+=`<span class="kh-leg" style="border-color:color-mix(in srgb,${col} 50%,var(--line))"><i style="background:${col}"></i><b>★ 我方 ${escH(g)}</b> 最佳 ${best} · 最新 ${lastR}${netHtml}</span>`;
     }
     if(anyGeo) legHtml+=`<span class="kh-leg" title="紫圈代表該期獲得 AI 摘要 / 精選 / PAA 引用"><i style="background:transparent;border:2px solid #a855f7"></i>GEO 引用</span>`;
     const firstDt=(viewRows[0].recorded_at||viewRows[0].date||'').slice(0,16);
     const lastDt=(viewRows[n-1].recorded_at||viewRows[n-1].date||'').slice(0,16);
-    const spanTxt=n===1?`基準時間：${escH(firstDt)}（再錄下一期即自動繪出走勢曲線）`:`歷程：${escH(firstDt)} → ${escH(lastDt)}（共 ${n} 期）`;
-    const hdHtml=`<div class="kh-chart-hd"><div class="kh-legs">${legHtml}<span style="margin-left:2px">${spanTxt}</span></div>${n>1?`<div class="kh-xsw" title="切換橫軸時間間距模式"><button type="button" class="${gKhState.xMode!=='time'?'on':''}" onclick="setKhXMode('even')">等距期數</button><button type="button" class="${gKhState.xMode==='time'?'on':''}" onclick="setKhXMode('time')">真實時間</button></div>`:''}</div>`;
+    const spanTxt=n===1?`基準時間：${escH(firstDt)}`:`歷程：${escH(firstDt)} → ${escH(lastDt)}（共 ${n} 期）`;
+    const compSwBtn=(!clientMode && topCompSeries.length>0)?`<button type="button" class="kh-csw ${gKhState.showComp?'on':''}" onclick="toggleKhAllComp()" title="點擊顯示／隱藏同場競爭對手曲線">⚔️ 競爭對手曲線 (${visibleComps.length}/${topCompSeries.length})</button>`:'';
+    const hdHtml=`<div class="kh-chart-hd"><div class="kh-legs">${legHtml}${compSwBtn}<span style="margin-left:2px">${spanTxt}</span></div>${n>1?`<div class="kh-xsw" title="切換橫軸時間間距模式"><button type="button" class="${gKhState.xMode!=='time'?'on':''}" onclick="setKhXMode('even')">等距期數</button><button type="button" class="${gKhState.xMode==='time'?'on':''}" onclick="setKhXMode('time')">真實時間</button></div>`:''}</div>`;
+    const compBarHtml=(!clientMode && gKhState.showComp && topCompSeries.length>0)?`<div class="kh-comp-bar"><span style="font-size:10.5px;font-weight:700;color:var(--muted);margin-right:2px">⚔️ ${escH(compGl)} 競品（Hover 高亮／點擊開關）：</span>${topCompSeries.map(s=>{
+      const isOff=!!gKhState.hiddenComps[s.host];
+      return `<button type="button" class="kh-cchip ${isOff?'off':''}" data-chost="${escH(s.host)}" style="--cc:${s.col}" title="停留高亮 ${escH(s.host)} 曲線｜點擊顯示或隱藏" onmouseenter="hlKhComp('${escJsQ(s.host)}',true)" onmouseleave="hlKhComp('${escJsQ(s.host)}',false)" onclick="toggleKhOneComp('${escJsQ(s.host)}')">${compIconBadgeHtml(s.host,'sm')}<span class="cdash"></span><span>${escH(s.host)}</span><b style="color:${s.col}">#${s.latestRank}</b></button>`;
+    }).join('')}</div>`:'';
 
     let defs='<defs>';
-    byG.forEach((_,idx)=>{});
     let gIdx=0;
     for(const [g] of byG.entries()){
       const col=colors[gIdx%colors.length];
       defs+=`<linearGradient id="khGrad_${gIdx}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${col}" stop-opacity="0.22"/><stop offset="100%" stop-color="${col}" stop-opacity="0.01"/></linearGradient>`;
       gIdx++;
     }
+    const rightLabels=[];
+    visibleComps.forEach(s=>{
+      const lastPt=s.pts[s.pts.length-1];
+      const lx=rawXs[lastPt.idx], ly=yForRank(Math.min(maxScale,lastPt.rank));
+      defs+=`<clipPath id="${s.cid}"><circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="5.6"/></clipPath>`;
+    });
     defs+='</defs>';
 
-    let svg=`<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;max-height:218px;display:block;overflow:visible">${defs}`;
+    let svg=`<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;max-height:242px;display:block;overflow:visible">${defs}`;
     // Highlight Page 1 zone when viewing multi-page range
     if(maxScale>10){
       const p1Bot=yForRank(10);
-      svg+=`<rect x="${padL}" y="${padT-6}" width="${W-padL-padR}" height="${(p1Bot-padT+8).toFixed(1)}" rx="5" fill="#0891b2" fill-opacity="0.055"/>`;
-      svg+=`<text x="${W-padR-4}" y="${padT+6}" text-anchor="end" font-size="8.8" font-weight="700" fill="#0891b2" opacity="0.72">第 1 頁區間 (Top 10)</text>`;
+      svg+=`<rect x="${padL}" y="${padT-6}" width="${gridR-padL}" height="${(p1Bot-padT+8).toFixed(1)}" rx="5" fill="#0891b2" fill-opacity="0.055"/>`;
+      svg+=`<text x="${gridR-4}" y="${padT+6}" text-anchor="end" font-size="8.8" font-weight="700" fill="#0891b2" opacity="0.72">第 1 頁區間 (Top 10)</text>`;
     }
     // Y-axis grid lines
     yTicks.forEach(v=>{
       const y=yForRank(v);
-      svg+=`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W-padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="${v===1||v===10?'0.2':'0.11'}" stroke-dasharray="${v===1?'':'3,3'}"/><text x="${padL-8}" y="${(y+3.5).toFixed(1)}" text-anchor="end" font-size="9.8" font-weight="${v===1?'800':'600'}" fill="currentColor" opacity="${v===1?'0.85':'0.58'}">#${v}</text>`;
+      svg+=`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${gridR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="${v===1||v===10?'0.2':'0.11'}" stroke-dasharray="${v===1?'':'3,3'}"/><text x="${padL-8}" y="${(y+3.5).toFixed(1)}" text-anchor="end" font-size="9.8" font-weight="${v===1?'800':'600'}" fill="currentColor" opacity="${v===1?'0.85':'0.58'}">#${v}</text>`;
     });
     // Unranked baseline
-    svg+=`<line x1="${padL}" y1="${unrankY}" x2="${W-padR}" y2="${unrankY}" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="2,4"/><text x="${padL-8}" y="${unrankY+3.5}" text-anchor="end" font-size="9.2" fill="currentColor" opacity="0.5">未進榜</text>`;
+    svg+=`<line x1="${padL}" y1="${unrankY}" x2="${gridR}" y2="${unrankY}" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="2,4"/><text x="${padL-8}" y="${unrankY+3.5}" text-anchor="end" font-size="9.2" fill="currentColor" opacity="0.5">未進榜</text>`;
     // Bottom X-axis timeline rail
-    svg+=`<line x1="${padL}" y1="${axisY}" x2="${W-padR}" y2="${axisY}" stroke="currentColor" stroke-opacity="0.24"/>`;
+    svg+=`<line x1="${padL}" y1="${axisY}" x2="${gridR}" y2="${axisY}" stroke="currentColor" stroke-opacity="0.24"/>`;
 
     // X-axis timestamp ticks & smart non-overlapping date/time labels
     let lastLblX=-999;
@@ -2307,9 +2571,6 @@ function renderKwHistory(){
       const isLast=(i===n-1);
       const canDraw=(cx-lastLblX>=56) && (!isLast || (cx-lastLblX>=42) || n<=2);
       if(i===0 || isLast || (canDraw && (rawXs[n-1]-cx>=48))){
-        if(isLast && cx-lastLblX<44 && i>0){
-          // skip colliding penultimate wasn't drawn, safe
-        }
         const rawDt=String(r.recorded_at||((r.date||'')+' '+(r.time||''))).trim();
         const [dPart,tPart]=rawDt.split(/\s+/);
         const dShort=dPart?(multiYear?dPart.replace(/-/g,'/'):dPart.slice(5).replace(/-/g,'/')):`#${i+1}`;
@@ -2320,7 +2581,45 @@ function renderKwHistory(){
       }
     });
 
-    // Smooth curves + gradient areas per country
+    // 1) Competitor Smooth Dashed Curves & Favicon Nodes (drawn underneath our own curve)
+    visibleComps.forEach(s=>{
+      const cCoords=[];
+      s.pts.forEach((pt,k)=>{
+        let x=rawXs[pt.idx];
+        if(k>0 && x<=cCoords[k-1].x) x=cCoords[k-1].x+1.5;
+        const y=yForRank(Math.min(maxScale,pt.rank));
+        cCoords.push({x,y,pt});
+      });
+      let gSvg=`<g class="kh-cgrp" data-chost="${escH(s.host)}">`;
+      if(cCoords.length===1){
+        const c0=cCoords[0];
+        gSvg+=`<line class="kh-cpath" x1="${padL}" y1="${c0.y.toFixed(1)}" x2="${gridR}" y2="${c0.y.toFixed(1)}" stroke="${s.col}" stroke-opacity="0.34" stroke-width="1.4" stroke-dasharray="4,4"/>`;
+      }else if(cCoords.length>=2){
+        const {stroke}=buildMonotoneCurve(cCoords);
+        gSvg+=`<path class="kh-cpath" d="${stroke}" fill="none" stroke="${s.col}" stroke-opacity="0.78" stroke-width="1.85" stroke-dasharray="5,3" stroke-linecap="round" stroke-linejoin="round"/>`;
+      }
+      cCoords.forEach((c,k)=>{
+        const isLast=(k===cCoords.length-1);
+        if(isLast){
+          const ch=(s.host[0]||'?').toUpperCase();
+          gSvg+=`<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="6.4" fill="${s.col}" stroke="#fff" stroke-width="1.3"/>`;
+          gSvg+=`<text x="${c.x.toFixed(1)}" y="${(c.y+2.8).toFixed(1)}" text-anchor="middle" font-size="7.5" font-weight="800" fill="#fff">${escH(ch)}</text>`;
+          gSvg+=`<image href="${escH(compFaviconUrl(s.host))}" x="${(c.x-5.6).toFixed(1)}" y="${(c.y-5.6).toFixed(1)}" width="11.2" height="11.2" clip-path="url(#${s.cid})" preserveAspectRatio="xMidYMid slice"/>`;
+          gSvg+=`<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="6.4" fill="none" stroke="${s.col}" stroke-width="1.4"/>`;
+        }else{
+          gSvg+=`<circle class="kh-cdot" cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="3.6" fill="${s.col}" stroke="#fff" stroke-width="1.3"/>`;
+        }
+        const u=`https://${s.host}`;
+        gSvg+=`<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="10.5" fill="transparent" style="cursor:pointer" onmouseenter="hoverKhCompPt('${escJsQ(s.host)}',${c.pt.rank},${c.pt.r._rawIdx},'${s.col}',${(c.x/W*100).toFixed(2)},${(c.y/H*100).toFixed(2)})" onmouseleave="leaveKhCompPt('${escJsQ(s.host)}',${c.pt.r._rawIdx})" onclick="openExternalUrl('${escJsQ(u)}')"/>`;
+      });
+      gSvg+=`</g>`;
+      svg+=gSvg;
+      const lastC=cCoords[cCoords.length-1];
+      const shortH=s.host.length>15?(s.host.slice(0,14)+'…'):s.host;
+      rightLabels.push({origX:lastC.x,origY:lastC.y,y:lastC.y,col:s.col,host:s.host,isSelf:false,txt:`#${lastC.pt.rank} ${shortH}`});
+    });
+
+    // 2) Our Own Brand Smooth Solid Curves + Gradient Area ON TOP
     let ci=0;
     const showGlOnNode=(byG.size>1);
     for(const [g,pts] of byG.entries()){
@@ -2335,18 +2634,47 @@ function renderKwHistory(){
       });
       if(coords.length===1){
         const c0=coords[0];
-        svg+=`<line x1="${padL}" y1="${c0.y.toFixed(1)}" x2="${W-padR}" y2="${c0.y.toFixed(1)}" stroke="${col}" stroke-opacity="0.32" stroke-width="1.5" stroke-dasharray="4,4"/>`;
+        svg+=`<line x1="${padL}" y1="${c0.y.toFixed(1)}" x2="${gridR}" y2="${c0.y.toFixed(1)}" stroke="${col}" stroke-opacity="0.38" stroke-width="1.8" stroke-dasharray="4,4"/>`;
         svg+=`<circle cx="${c0.x.toFixed(1)}" cy="${c0.y.toFixed(1)}" r="9.5" fill="${col}" fill-opacity="0.16"/>`;
       }else{
         const {stroke}=buildMonotoneCurve(coords);
         const areaBase=Math.min(axisY-3, Math.max(...coords.map(c=>c.y))+18);
         const area=`${stroke} L${coords[coords.length-1].x.toFixed(1)},${areaBase.toFixed(1)} L${coords[0].x.toFixed(1)},${areaBase.toFixed(1)} Z`;
         svg+=`<path d="${area}" fill="url(#khGrad_${gIdxCur})"/>`;
-        svg+=`<path d="${stroke}" fill="none" stroke="${col}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>`;
+        svg+=`<path d="${stroke}" fill="none" stroke="${col}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>`;
+      }
+      if(hasRightLane && g===compGl){
+        const lastC=coords[coords.length-1], lx=lastC.p.x;
+        const absR=lx.page>0?((lx.page-1)*10+lx.rank):0;
+        rightLabels.push({origX:lastC.x,origY:lastC.y,y:lastC.y,col,host:'',isSelf:true,txt:`★ ${absR>0?'#'+absR:'未進'} 我方`});
       }
     }
 
-    // Interactive nodes & labels on top
+    // 3) Collision-resolved Direct End-Labels in Right Lane (when competitor curves are active)
+    if(hasRightLane && rightLabels.length){
+      rightLabels.sort((a,b)=>a.y-b.y);
+      const minGap=13.5;
+      for(let i=1;i<rightLabels.length;i++){
+        if(rightLabels[i].y-rightLabels[i-1].y<minGap) rightLabels[i].y=rightLabels[i-1].y+minGap;
+      }
+      const maxY=axisY-5;
+      if(rightLabels[rightLabels.length-1].y>maxY){
+        rightLabels[rightLabels.length-1].y=maxY;
+        for(let i=rightLabels.length-2;i>=0;i--){
+          if(rightLabels[i+1].y-rightLabels[i].y<minGap) rightLabels[i].y=Math.max(padT-8, rightLabels[i+1].y-minGap);
+        }
+      }
+      const lblX=gridR+10;
+      rightLabels.forEach(lb=>{
+        const evtAttr=lb.host?` class="kh-cgrp" data-chost="${escH(lb.host)}" style="cursor:pointer" onmouseenter="hlKhComp('${escJsQ(lb.host)}',true)" onmouseleave="hlKhComp('${escJsQ(lb.host)}',false)" onclick="openExternalUrl('https://${escJsQ(lb.host)}')"`:'';
+        svg+=`<g${evtAttr}>`+
+          `<path d="M${(lb.origX+7).toFixed(1)},${lb.origY.toFixed(1)} L${(lblX-3).toFixed(1)},${lb.y.toFixed(1)}" fill="none" stroke="${lb.col}" stroke-opacity="0.42" stroke-width="1" stroke-dasharray="${lb.isSelf?'':'2,2'}"/>`+
+          `<text x="${lblX}" y="${(lb.y+3.3).toFixed(1)}" font-size="${lb.isSelf?'10.2':'9.5'}" font-weight="${lb.isSelf?'800':'700'}" fill="${lb.col}">${escH(lb.txt)}</text>`+
+          `</g>`;
+      });
+    }
+
+    // 4) Interactive Our-Brand Nodes & Labels on very top
     ci=0;
     for(const [g,pts] of byG.entries()){
       const col=colors[ci++%colors.length];
@@ -2354,23 +2682,24 @@ function renderKwHistory(){
       pts.forEach((p,k)=>{
         const cx=p._cx, cy=p._cy, rx=p.x;
         const absR=rx.page>0?((rx.page-1)*10+rx.rank):0;
-        const rTxt=absR>0?`#${absR}`:'未進';
+        const rTxt=absR>0?`★#${absR}`:'未進';
         const hasGeo=!!(rx.aio_cited||rx.ai_cited||rx.featured_snippet||rx.paa_cited);
         const dMini=(rx._khDelta>0&&rx._khDelta<90)?` ▲${rx._khDelta}`:((rx._khDelta<0&&rx._khDelta>-90)?` ▼${Math.abs(rx._khDelta)}`:'');
-        const showLbl=(k===0 || k===pts.length-1 || rx._khDelta!==0 || (cx-lastNodeLblX>=46));
-        const lblY=(cy<padT+12)?(cy+15):(cy-9);
+        const isLast=(k===pts.length-1);
+        const showLbl=(!(hasRightLane && isLast && pts.length>1 && !dMini)) && (k===0 || isLast || rx._khDelta!==0 || (cx-lastNodeLblX>=46));
+        const lblY=(cy<padT+12)?(cy+16):(cy-9);
         if(showLbl) lastNodeLblX=cx;
         svg+=`<g id="khPt_${rx._rawIdx}" class="kh-pt">`+
           `<line class="kh-vline" x1="${cx.toFixed(1)}" y1="${padT-4}" x2="${cx.toFixed(1)}" y2="${axisY}" stroke="${col}" stroke-width="1.1" stroke-dasharray="2,2"/>`+
-          (hasGeo?`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="8.2" fill="none" stroke="#a855f7" stroke-width="2"/>`:'')+
-          `<circle class="kh-dot" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.8" fill="${col}" stroke="#fff" stroke-width="1.8"/>`+
+          (hasGeo?`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="8.5" fill="none" stroke="#a855f7" stroke-width="2"/>`:'')+
+          `<circle class="kh-dot" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="5.3" fill="${col}" stroke="#fff" stroke-width="2"/>`+
           (showLbl?`<text x="${cx.toFixed(1)}" y="${lblY.toFixed(1)}" text-anchor="middle" font-size="9.8" font-weight="800" fill="${col}">${escH((showGlOnNode?g+' ':'')+rTxt+dMini)}</text>`:'')+
           `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="13" fill="transparent" style="cursor:pointer" onmouseenter="hoverKhPt(${rx._rawIdx},${(cx/W*100).toFixed(2)},${(cy/H*100).toFixed(2)})" onmouseleave="leaveKhPt(${rx._rawIdx})" onclick="openResEvidence(${rx._rawIdx})"/>`+
           `</g>`;
       });
     }
     svg+=`</svg>`;
-    chartEl.innerHTML=hdHtml+`<div class="kh-svg-wrap">${svg}<div id="khTip" class="kh-tip"></div></div>`;
+    chartEl.innerHTML=hdHtml+compBarHtml+`<div class="kh-svg-wrap">${svg}<div id="khTip" class="kh-tip"></div></div>`;
   }else{
     chartEl.innerHTML='<div style="font-size:12px;color:var(--muted);text-align:center;padding:10px">尚無歷史紀錄</div>';
   }
@@ -2384,7 +2713,7 @@ function renderKwHistory(){
     const geoTag=(x.aio_cited||x.ai_cited)?`<span class="rbadge rb-geo">🤖 AI引用</span>`:(x.has_aio?`<span class="rbadge rb-muted">有AIO未引用</span>`:'');
     const landInfo=resolveLandingInfo(x);
     const landMini=(landInfo&&!landInfo.isHomeFallback)?`<a class="kw-land" style="max-width:230px" href="${escH(landInfo.url)}" title="開啟當期進榜官網頁：${escH(landInfo.url)}" onclick="event.preventDefault();openExternalUrl('${escJsQ(landInfo.url)}')">↪ ${escH(formatShortLanding(landInfo.url))}</a>`:'';
-    const compPill=x.top_competitors?`<span class="rbadge rb-muted" title="當期同頁排在前面的競爭網域：${escH(x.top_competitors)}">🏆 ${escH(x.top_competitors)}</span>`:'';
+    const compPill=x.top_competitors?compIconsStackHtml(x,5):'';
     return `<div id="khRow_${x._rawIdx}" class="kh-row" onmouseenter="hlKhNode(${x._rawIdx},true)" onmouseleave="hlKhNode(${x._rawIdx},false)"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${hasImg?`<input type="checkbox" id="khChk_${x._rawIdx}" onchange="toggleKhPick(${x._rawIdx},this)" title="勾選兩期進行並排對比">`:''}<span class="rbadge rb-muted" style="font-weight:700">第${periodNo}期</span><span class="tbl-dt">${escH(x.recorded_at||x.date||'')}</span><b>${escH((x.gl||'').toUpperCase())}</b>${x.page>0?`<span class="rbadge rb-seo" data-serp-idx="${x._rawIdx}">P${x.page} #${x.rank}</span>`:`<span style="color:var(--muted)" data-serp-idx="${x._rawIdx}">未進榜</span>`}${dTag}${geoTag}${envPill}${capPill}${compPill}${landMini}</div><div class="tbl-acts">${x.f&&!x._missing?`<button type="button" class="tbl-btn" title="播放 MP4" onclick="openVideoModal(gResRaw[${x._rawIdx}])">▶</button>`:''}${hasImg?`<button type="button" class="tbl-btn" title="看全頁" onclick="openFullImgLightbox(gResRaw[${x._rawIdx}])">🔍</button>`:''}<button type="button" class="tbl-btn del internal-only" title="刪除此筆" onclick="delResRow(${x._rawIdx});setTimeout(renderKwHistory,200)">🗑</button></div></div>`;
   }).join('');
   document.getElementById('khDiffWrap').innerHTML='';

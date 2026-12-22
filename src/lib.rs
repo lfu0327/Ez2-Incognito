@@ -1180,7 +1180,7 @@ fn record_one_keyword(
         }
 
         let find_js = format!(
-            "(()=>{{const dom='{}';const hs=[...document.querySelectorAll('#rso h3, #search h3')];const seen=new Set(),tops=[];let rank=0;for(const h of hs){{const a=h.closest('a')||h.querySelector('a');if(!a)continue;const href=a.href||'';if(!href.startsWith('http'))continue;if(a.closest('[data-text-ad]'))continue;const card=a.closest('div.g, div.MjjYud, div[data-hveid]')||a;if(seen.has(card))continue;seen.add(card);rank++;let host='';try{{host=new URL(href).hostname.replace(/^www\\./,'');}}catch(e){{}}if(host&&tops.length<3&&!host.toLowerCase().includes(dom))tops.push('#'+rank+' '+host);const cite=(card.querySelector('cite')?.innerText||'');if(href.toLowerCase().includes(dom)||cite.toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom)){{card.scrollIntoView({{block:'center',behavior:'instant'}});const r=card.getBoundingClientRect();const topOff=window.outerHeight-window.innerHeight;return JSON.stringify({{found:true,rank,x:Math.round(window.screenX+r.left),y:Math.round(window.screenY+topOff+r.top),w:Math.round(r.width),h:Math.round(r.height),url:href,title:(h.innerText||'').trim(),tops:tops.join(' · ')}});}}}}return JSON.stringify({{found:false,total:rank,tops:tops.join(' · ')}});}})()",
+            "(()=>{{const dom='{}';const hs=[...document.querySelectorAll('#rso h3, #search h3')];const seen=new Set(),tops=[];let rank=0,hit=null;for(const h of hs){{const a=h.closest('a')||h.querySelector('a');if(!a)continue;const href=a.href||'';if(!href.startsWith('http'))continue;if(a.closest('[data-text-ad]'))continue;const card=a.closest('div.g, div.MjjYud, div[data-hveid]')||a;if(seen.has(card))continue;seen.add(card);rank++;const cite=(card.querySelector('cite')?.innerText||'');const isSelf=href.toLowerCase().includes(dom)||cite.toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom);if(!isSelf&&tops.length<8){{let host='';try{{host=new URL(href).hostname.replace(/^www\\./,'');}}catch(e){{}}if(host)tops.push('#'+rank+' '+host);}}if(isSelf&&!hit){{hit={{card,rank,href,title:(h.innerText||'').trim()}};}}}}if(hit){{hit.card.scrollIntoView({{block:'center',behavior:'instant'}});const r=hit.card.getBoundingClientRect();const topOff=window.outerHeight-window.innerHeight;return JSON.stringify({{found:true,rank:hit.rank,x:Math.round(window.screenX+r.left),y:Math.round(window.screenY+topOff+r.top),w:Math.round(r.width),h:Math.round(r.height),url:hit.href,title:hit.title,tops:tops.join(' · ')}});}}return JSON.stringify({{found:false,total:rank,tops:tops.join(' · ')}});}})()",
             dom_escaped
         );
 
@@ -1815,7 +1815,7 @@ fn handle_http_client(mut stream: TcpStream) {
             unsafe { ez2_get_perm_flags(&mut ax, &mut sc, &mut ch, &mut ff) };
             let running = REC_RUNNING.load(Ordering::Acquire);
             let out = format!(
-                "{{\"ok\":true,\"version\":\"2.9.31\",\"ax\":{},\"screen\":{},\"chrome\":{},\"ffmpeg\":{},\"running\":{}}}",
+                "{{\"ok\":true,\"version\":\"2.9.32\",\"ax\":{},\"screen\":{},\"chrome\":{},\"ffmpeg\":{},\"running\":{}}}",
                 ax != 0, sc != 0, ch != 0, ff != 0, running
             );
             send_http(stream, "200 OK", "application/json", &out);
