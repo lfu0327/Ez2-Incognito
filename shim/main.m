@@ -6,6 +6,7 @@ extern void ez2_handle_url(const char *url);
 extern void ez2_start_auto_record(const char *query);
 extern void ez2_stop_auto_record(void);
 extern void ez2_start_http_api(void);
+extern void ez2_cleanup_session(void);
 extern void ez2_show_info(void);
 
 static BOOL has_ffmpeg(void);
@@ -63,6 +64,9 @@ void ez2_rec_status(const char *msg) {
     if (!msg) return;
     NSString *str = [NSString stringWithUTF8String:msg];
     dispatch_async(dispatch_get_main_queue(), ^{
+        if ([str containsString:@"真人驗證"]) {
+            NSBeep();
+        }
         if (!gWizWebView) return;
         NSString *esc = [[str stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
                          stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
@@ -329,7 +333,7 @@ void ez2_show_incognito_red_box(int seconds) {
                                               styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
-    [w setTitle:@"Ez2 無痕查看 · v2.9.30"];
+    [w setTitle:@"Ez2 無痕查看 · v2.9.31"];
     [w setContentMinSize:NSMakeSize(520, 175)];
     [w center];
     [w setDelegate:self];
@@ -671,6 +675,47 @@ void ez2_show_incognito_red_box(int seconds) {
                 [[NSWorkspace sharedWorkspace] openURL:u];
             }
         }
+    } else if ([body hasPrefix:@"slimOldMedia:"]) {
+        NSString *payload = [body substringFromIndex:[@"slimOldMedia:" length]];
+        NSRange nl1 = [payload rangeOfString:@"\n"];
+        if (nl1.location != NSNotFound) {
+            NSString *dir = [[payload substringToIndex:nl1.location] stringByExpandingTildeInPath];
+            NSString *rest = [payload substringFromIndex:nl1.location + 1];
+            NSRange nl2 = [rest rangeOfString:@"\n"];
+            if (nl2.location != NSNotFound) {
+                NSString *filesJson = [rest substringToIndex:nl2.location];
+                NSString *indexStr = [rest substringFromIndex:nl2.location + 1];
+                NSData *fData = [filesJson dataUsingEncoding:NSUTF8StringEncoding];
+                NSArray *files = [NSJSONSerialization JSONObjectWithData:fData options:0 error:nil];
+                NSFileManager *fm = [NSFileManager defaultManager];
+                unsigned long long freedBytes = 0;
+                NSUInteger delCnt = 0;
+                if ([files isKindOfClass:[NSArray class]]) {
+                    for (id fn in files) {
+                        if (![fn isKindOfClass:[NSString class]]) continue;
+                        NSString *baseName = [(NSString *)fn lastPathComponent];
+                        if (![baseName hasSuffix:@".mp4"] || baseName.length < 5) continue;
+                        NSString *target = [dir stringByAppendingPathComponent:baseName];
+                        if ([fm fileExistsAtPath:target]) {
+                            NSDictionary *attrs = [fm attributesOfItemAtPath:target error:nil];
+                            unsigned long long sz = [attrs fileSize];
+                            if ([fm removeItemAtPath:target error:nil]) {
+                                freedBytes += sz;
+                                delCnt++;
+                            }
+                        }
+                    }
+                }
+                [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *idxPath = [dir stringByAppendingPathComponent:@"index.json"];
+                [indexStr writeToFile:idxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                unsigned long long freedKB = freedBytes / 1024;
+                if (gWizWebView) {
+                    NSString *js = [NSString stringWithFormat:@"if(window.onMediaSlimmed)onMediaSlimmed(%lu,%llu);", (unsigned long)delCnt, freedKB];
+                    [gWizWebView evaluateJavaScript:js completionHandler:nil];
+                }
+            }
+        }
     } else if ([body hasPrefix:@"copyText:"]) {
         NSString *txt = [body substringFromIndex:[@"copyText:" length]];
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -696,8 +741,13 @@ void ez2_show_incognito_red_box(int seconds) {
 
 - (void)windowWillClose:(NSNotification *)notification {
     if (notification.object == gWizWin) {
+        ez2_cleanup_session();
         [NSApp terminate:nil];
     }
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    ez2_cleanup_session();
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -734,7 +784,7 @@ void ez2_show_incognito_red_box(int seconds) {
                     [ud synchronize];
                 }
             }
-            NSString *curVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"2.9.30";
+            NSString *curVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"2.9.31";
             NSString *lastVer = [ud stringForKey:@"lastSeenVersion"];
             BOOL isNewer = (lastVer != nil) && ([curVer compare:lastVer options:NSNumericSearch] == NSOrderedDescending);
             BOOL expand = (!authorized) || isNewer;

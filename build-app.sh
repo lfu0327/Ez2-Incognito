@@ -47,9 +47,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.9.30</string>
+  <string>2.9.31</string>
   <key>CFBundleVersion</key>
-  <string>65</string>
+  <string>66</string>
   <key>LSMinimumSystemVersion</key>
   <string>11.0</string>
   <key>LSUIElement</key>

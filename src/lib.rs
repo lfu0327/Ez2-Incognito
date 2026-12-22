@@ -45,6 +45,113 @@ fn detect_captcha_kind(cdp: &mut CdpWs) -> Option<String> {
 static REC_LOGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static API_STARTED: AtomicBool = AtomicBool::new(false);
 
+struct CleanChromeSession {
+    child: Child,
+    port: u16,
+    prof_dir: String,
+    proxy: String,
+}
+
+static LIVE_CHROME: OnceLock<Mutex<Option<CleanChromeSession>>> = OnceLock::new();
+
+fn close_live_chrome() {
+    if let Some(m) = LIVE_CHROME.get() {
+        if let Ok(mut guard) = m.lock() {
+            if let Some(mut sess) = guard.take() {
+                let _ = sess.child.kill();
+                let _ = sess.child.wait();
+                let _ = fs::remove_dir_all(&sess.prof_dir);
+            }
+        }
+    }
+}
+
+fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str) -> Result<CdpWs, String> {
+    let m = LIVE_CHROME.get_or_init(|| Mutex::new(None));
+    let mut reuse_port: Option<u16> = None;
+    if let Ok(mut guard) = m.lock() {
+        if let Some(sess) = guard.as_mut() {
+            let alive = sess.child.try_wait().ok().flatten().is_none();
+            if alive && sess.proxy == proxy {
+                reuse_port = Some(sess.port);
+            } else {
+                let _ = sess.child.kill();
+                let _ = sess.child.wait();
+                let _ = fs::remove_dir_all(&sess.prof_dir);
+                *guard = None;
+            }
+        }
+    }
+    if let Some(port) = reuse_port {
+        if let Some(ws_path) = http_get_local(port, "/json/list").and_then(|j| extract_ws_path(&j)) {
+            if let Some(mut cdp) = CdpWs::connect(port, &ws_path) {
+                send_status(&format!("{} 沿用乾淨無痕視窗前往 Google 首頁（{}）…", idx_label, gl.to_uppercase()));
+                let nav_js = format!("window.location.href='{}';'NAV'", home_url.replace('\\', "\\\\").replace('\'', "\\'"));
+                let _ = cdp.eval_js(&nav_js);
+                thread::sleep(Duration::from_millis(550));
+                return Ok(cdp);
+            }
+        }
+        close_live_chrome();
+    }
+
+    let port: u16 = TcpListener::bind(("127.0.0.1", 0))
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or(19229);
+    let prof_dir = format!("/tmp/ez2-rec-prof-{}", port);
+    let _ = fs::remove_dir_all(&prof_dir);
+
+    send_status(&format!("{} 開啟乾淨無痕 Chrome（{}）…", idx_label, gl.to_uppercase()));
+    let mut chrome_args = vec![
+        "--incognito".to_string(),
+        format!("--user-data-dir={}", prof_dir),
+        format!("--remote-debugging-port={}", port),
+        "--remote-allow-origins=*".to_string(),
+        "--window-position=60,60".to_string(),
+        "--window-size=1280,820".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+    ];
+    if !proxy.is_empty() {
+        chrome_args.push(format!("--proxy-server={}", proxy));
+    }
+    chrome_args.push(home_url.to_string());
+    let mut chrome = Command::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        .args(&chrome_args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("無法啟動 Chrome ({})", e))?;
+
+    let mut ws_path = None;
+    for _ in 0..30 {
+        if let Some(j) = http_get_local(port, "/json/list") {
+            if let Some(wp) = extract_ws_path(&j) {
+                ws_path = Some(wp);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    let Some(cdp) = ws_path.and_then(|p| CdpWs::connect(port, &p)) else {
+        let _ = chrome.kill();
+        let _ = chrome.wait();
+        let _ = fs::remove_dir_all(&prof_dir);
+        return Err("無法連線 Chrome DevTools (19222)".to_string());
+    };
+    if let Ok(mut guard) = m.lock() {
+        *guard = Some(CleanChromeSession {
+            child: chrome,
+            port,
+            prof_dir,
+            proxy: proxy.to_string(),
+        });
+    }
+    Ok(cdp)
+}
+
 extern "C" {
     fn ez2_show_incognito_red_box(seconds: i32);
     fn ez2_show_target_red_box(x: i32, y: i32, w: i32, h: i32, label: *const c_char, seconds: i32);
@@ -297,10 +404,10 @@ fn handle_url_inner(raw: &str) {
         .status();
 
     let _ = copy_to_clipboard(&cfg.q);
-    thread::sleep(Duration::from_millis(500));
-    unsafe { ez2_show_incognito_red_box(5) };
+    thread::sleep(Duration::from_millis(650));
+    unsafe { ez2_show_incognito_red_box(6) };
 
-    thread::sleep(Duration::from_millis(1100));
+    thread::sleep(Duration::from_millis(2000));
 
     if let Err(err) = run_paste_and_enter() {
         if err.contains("1743") || err.contains("Apple events") {
@@ -780,17 +887,26 @@ fn upsert_task_json(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, entry_js
     let gl_pat = format!("\"gl\":\"{}\"", gl);
     let dom_pat = format!("\"domain\":\"{}\"", json_escape(domain));
     let mut entries: Vec<String> = Vec::new();
+    let mut inherit_hidden = false;
     for line in existing.lines() {
         let t = line.trim().trim_end_matches(',');
         if t.starts_with('{') && t.ends_with('}') {
             let is_same = t.contains(&q_pat) && t.contains(&gl_pat) && (!t.contains("\"domain\":\"") || t.contains(&dom_pat));
+            if is_same && t.contains("\"client_hidden\":true") {
+                inherit_hidden = true;
+            }
             if is_same && (t.contains("\"status\":\"pending\"") || t.contains("\"status\":\"error\"")) {
                 continue;
             }
             entries.push(t.to_string());
         }
     }
-    entries.push(entry_json.to_string());
+    let final_entry = if inherit_hidden && !entry_json.contains("\"client_hidden\":") && entry_json.ends_with('}') {
+        format!("{},\"client_hidden\":true}}", &entry_json[..entry_json.len() - 1])
+    } else {
+        entry_json.to_string()
+    };
+    entries.push(final_entry);
     let new_content = format!("[\n  {}\n]\n", entries.join(",\n  "));
     let _ = fs::write(&idx_path, new_content);
 }
@@ -877,60 +993,13 @@ fn record_one_keyword(
     out_dir: &PathBuf,
     idx_label: &str,
 ) -> Result<(), String> {
-    let port: u16 = TcpListener::bind(("127.0.0.1", 0))
-        .ok()
-        .and_then(|l| l.local_addr().ok())
-        .map(|a| a.port())
-        .unwrap_or(19229);
-    let prof_dir = format!("/tmp/ez2-rec-prof-{}", port);
-    let _ = fs::remove_dir_all(&prof_dir);
     let mut home_url = format!("https://www.google.com/?gl={}&hl={}&pws=0", gl, hl);
     if let Some(u) = uule {
         home_url.push_str("&uule=");
         home_url.push_str(&percent_encode(u));
     }
 
-    send_status(&format!("{} 開啟乾淨無痕 Chrome（{}）…", idx_label, gl.to_uppercase()));
-    let mut chrome_args = vec![
-        "--incognito".to_string(),
-        format!("--user-data-dir={}", prof_dir),
-        format!("--remote-debugging-port={}", port),
-        "--remote-allow-origins=*".to_string(),
-        "--window-position=60,60".to_string(),
-        "--window-size=1280,820".to_string(),
-        "--no-first-run".to_string(),
-        "--no-default-browser-check".to_string(),
-    ];
-    if !proxy.is_empty() {
-        chrome_args.push(format!("--proxy-server={}", proxy));
-    }
-    chrome_args.push(home_url.clone());
-    let mut chrome = Command::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-        .args(&chrome_args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("無法啟動 Chrome ({})", e))?;
-
-    let mut ws_path = None;
-    for _ in 0..30 {
-        if let Some(j) = http_get_local(port, "/json/list") {
-            if let Some(wp) = extract_ws_path(&j) {
-                ws_path = Some(wp);
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
-
-    let mut cdp = match ws_path.and_then(|p| CdpWs::connect(port, &p)) {
-        Some(c) => c,
-        None => {
-            let _ = chrome.kill();
-            let _ = chrome.wait();
-            return Err("無法連線 Chrome DevTools (19222)".to_string());
-        }
-    };
+    let mut cdp = ensure_live_chrome_cdp(&home_url, proxy, idx_label, gl)?;
 
     // Wait for Google homepage (or consent.google.com) to finish loading before interacting
     for _ in 0..20 {
@@ -975,36 +1044,56 @@ fn record_one_keyword(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| {
-            let _ = chrome.kill();
-            let _ = chrome.wait();
-            format!("無法啟動 screencapture ({})", e)
-        })?;
+        .map_err(|e| format!("無法啟動 screencapture ({})", e))?;
 
-    thread::sleep(Duration::from_millis(600));
-    unsafe { ez2_show_incognito_red_box(4) };
-    thread::sleep(Duration::from_millis(1000));
-
-    send_status(&format!("{} 輸入「{}」並搜尋…", idx_label, q));
-    let q_js = q.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', " ");
-    let mut typed = false;
-    for _ in 0..10 {
-        let type_js = format!(
-            "(()=>{{const el=document.querySelector('textarea[name=q],input[name=q]');if(!el)return 'NO_INPUT';el.focus();el.value='{}';el.dispatchEvent(new Event('input',{{bubbles:true}}));return 'TYPED';}})()",
-            q_js
-        );
-        if let Some(r) = cdp.eval_js(&type_js) {
-            if json_extract_value_str(&r).as_deref() == Some("TYPED") {
-                typed = true;
+    thread::sleep(Duration::from_millis(450));
+    let focus_js = "(()=>{const el=document.querySelector('textarea[name=q],input[name=q]');if(!el)return 'NO_INPUT';el.focus();el.click();el.value='';return 'FOCUSED';})()";
+    let mut has_input = false;
+    for _ in 0..8 {
+        if let Some(r) = cdp.eval_js(focus_js) {
+            if json_extract_value_str(&r).as_deref() == Some("FOCUSED") {
+                has_input = true;
                 break;
             }
         }
-        thread::sleep(Duration::from_millis(300));
+        thread::sleep(Duration::from_millis(250));
     }
-    if !typed {
+    unsafe { ez2_show_incognito_red_box(5) };
+    // Hold 2.0 seconds with blinking cursor inside search box so viewer clearly sees clean incognito Google homepage
+    for _ in 0..8 {
+        if REC_CANCEL.load(Ordering::Relaxed) {
+            stop_screencapture(&mut sc);
+            let _ = fs::remove_file(&tmp_mp4);
+            return Err("使用者手動停止".to_string());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    send_status(&format!("{} 逐字輸入「{}」並按 Enter 搜尋…", idx_label, q));
+    if has_input {
+        let chars: Vec<char> = q.chars().collect();
+        let (min_d, max_d) = if chars.len() > 22 { (28, 52) } else { (45, 82) };
+        let mut built = String::new();
+        for ch in chars {
+            if REC_CANCEL.load(Ordering::Relaxed) {
+                stop_screencapture(&mut sc);
+                let _ = fs::remove_file(&tmp_mp4);
+                return Err("使用者手動停止".to_string());
+            }
+            built.push(ch);
+            let b_js = built.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', " ");
+            let c_js = ch.to_string().replace('\\', "\\\\").replace('\'', "\\'").replace('\n', " ");
+            let step_js = format!(
+                "(()=>{{const el=document.querySelector('textarea[name=q],input[name=q]');if(!el)return 'NO';el.focus();el.dispatchEvent(new KeyboardEvent('keydown',{{key:'{}',bubbles:true}}));el.value='{}';el.dispatchEvent(new InputEvent('input',{{data:'{}',inputType:'insertText',bubbles:true}}));el.dispatchEvent(new KeyboardEvent('keyup',{{key:'{}',bubbles:true}}));return 'OK';}})()",
+                c_js, b_js, c_js, c_js
+            );
+            let _ = cdp.eval_js(&step_js);
+            thread::sleep(Duration::from_millis(jitter_ms(min_d, max_d)));
+        }
+    } else {
         send_status(&format!("{} ⚠️ 未偵測到搜尋框，改直接導向搜尋頁…", idx_label));
     }
-    thread::sleep(Duration::from_millis(750));
+    thread::sleep(Duration::from_millis(550));
     let uule_pair = if let Some(u) = uule {
         format!(",['uule','{}']", u.replace('\'', ""))
     } else {
@@ -1016,7 +1105,7 @@ fn record_one_keyword(
         String::new()
     };
     let submit_js = format!(
-        "(()=>{{const el=document.querySelector('textarea[name=q],input[name=q]');if(el){{const f=el.closest('form');if(f){{for(const[k,v]of[['gl','{}'],['hl','{}'],['pws','0']{}]){{let i=f.querySelector('input[name=\"'+k+'\"]');if(!i){{i=document.createElement('input');i.type='hidden';i.name=k;f.appendChild(i);}}i.value=v;}}if(f.requestSubmit)f.requestSubmit();else f.submit();return 'SUBMITTED';}}}}window.location.href='https://www.google.com/search?q={}&gl={}&hl={}&pws=0{}';return 'NAV';}})()",
+        "(()=>{{const el=document.querySelector('textarea[name=q],input[name=q]');if(el){{el.dispatchEvent(new KeyboardEvent('keydown',{{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}}));const f=el.closest('form');if(f){{for(const[k,v]of[['gl','{}'],['hl','{}'],['pws','0']{}]){{let i=f.querySelector('input[name=\"'+k+'\"]');if(!i){{i=document.createElement('input');i.type='hidden';i.name=k;f.appendChild(i);}}i.value=v;}}if(f.requestSubmit)f.requestSubmit();else f.submit();return 'SUBMITTED';}}}}window.location.href='https://www.google.com/search?q={}&gl={}&hl={}&pws=0{}';return 'NAV';}})()",
         gl,
         hl,
         uule_pair,
@@ -1046,6 +1135,7 @@ fn record_one_keyword(
     let mut found_rank: Option<u32> = None;
     let mut found_url = String::new();
     let mut found_title = String::new();
+    let mut page1_tops = String::new();
     let mut geo = GeoInfo::default();
     let mut cover_webp_bytes: Option<Vec<u8>> = None;
     let mut full_webp_bytes: Option<Vec<u8>> = None;
@@ -1053,9 +1143,7 @@ fn record_one_keyword(
     for page in 1..=max_pages {
         if REC_CANCEL.load(Ordering::Relaxed) {
             stop_screencapture(&mut sc);
-            let _ = chrome.kill();
-            let _ = chrome.wait();
-            let _ = fs::remove_dir_all(&prof_dir);
+            let _ = fs::remove_file(&tmp_mp4);
             return Err("使用者手動停止".to_string());
         }
         send_status(&format!("{} 掃描第 {} 頁…", idx_label, page));
@@ -1069,9 +1157,7 @@ fn record_one_keyword(
             }
             stop_screencapture(&mut sc);
             let _ = fs::remove_file(&tmp_mp4);
-            let _ = chrome.kill();
-            let _ = chrome.wait();
-            let _ = fs::remove_dir_all(&prof_dir);
+            // Keep clean incognito Chrome window open on screen so human user may inspect or complete it directly in visible UI
             return Err(format!("CAPTCHA:{}|{}", cap_kind, cap_file));
         }
 
@@ -1094,13 +1180,16 @@ fn record_one_keyword(
         }
 
         let find_js = format!(
-            "(()=>{{const dom='{}';const hs=[...document.querySelectorAll('#rso h3, #search h3')];const seen=new Set();let rank=0;for(const h of hs){{const a=h.closest('a')||h.querySelector('a');if(!a)continue;const href=a.href||'';if(!href.startsWith('http'))continue;if(a.closest('[data-text-ad]'))continue;const card=a.closest('div.g, div.MjjYud, div[data-hveid]')||a;if(seen.has(card))continue;seen.add(card);rank++;const cite=(card.querySelector('cite')?.innerText||'');if(href.toLowerCase().includes(dom)||cite.toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom)){{card.scrollIntoView({{block:'center',behavior:'instant'}});const r=card.getBoundingClientRect();const topOff=window.outerHeight-window.innerHeight;return JSON.stringify({{found:true,rank,x:Math.round(window.screenX+r.left),y:Math.round(window.screenY+topOff+r.top),w:Math.round(r.width),h:Math.round(r.height),url:href,title:(h.innerText||'').trim()}});}}}}return JSON.stringify({{found:false,total:rank}});}})()",
+            "(()=>{{const dom='{}';const hs=[...document.querySelectorAll('#rso h3, #search h3')];const seen=new Set(),tops=[];let rank=0;for(const h of hs){{const a=h.closest('a')||h.querySelector('a');if(!a)continue;const href=a.href||'';if(!href.startsWith('http'))continue;if(a.closest('[data-text-ad]'))continue;const card=a.closest('div.g, div.MjjYud, div[data-hveid]')||a;if(seen.has(card))continue;seen.add(card);rank++;let host='';try{{host=new URL(href).hostname.replace(/^www\\./,'');}}catch(e){{}}if(host&&tops.length<3&&!host.toLowerCase().includes(dom))tops.push('#'+rank+' '+host);const cite=(card.querySelector('cite')?.innerText||'');if(href.toLowerCase().includes(dom)||cite.toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom)){{card.scrollIntoView({{block:'center',behavior:'instant'}});const r=card.getBoundingClientRect();const topOff=window.outerHeight-window.innerHeight;return JSON.stringify({{found:true,rank,x:Math.round(window.screenX+r.left),y:Math.round(window.screenY+topOff+r.top),w:Math.round(r.width),h:Math.round(r.height),url:href,title:(h.innerText||'').trim(),tops:tops.join(' · ')}});}}}}return JSON.stringify({{found:false,total:rank,tops:tops.join(' · ')}});}})()",
             dom_escaped
         );
 
         if let Some(resp) = cdp.eval_js(&find_js) {
             log_rec(&format!("  page {} find_js resp: {}", page, resp));
             if let Some(val) = json_extract_value_str(&resp) {
+                if page == 1 {
+                    page1_tops = extract_json_field_str(&val, "tops");
+                }
                 if val.contains("\"found\":true") {
                     let extract_num = |k: &str| -> i32 {
                         let pat = format!("\"{}\":", k);
@@ -1198,9 +1287,6 @@ fn record_one_keyword(
     }
 
     stop_screencapture(&mut sc);
-    let _ = chrome.kill();
-    let _ = chrome.wait();
-    let _ = fs::remove_dir_all(&prof_dir);
 
     let (stamp, date_str, time_str, recorded_at) = now_parts();
     let slug = slugify(q);
@@ -1281,7 +1367,7 @@ fn record_one_keyword(
         let comp_val = if company.is_empty() { domain } else { company };
         let eff_target_url = if !found_url.is_empty() { found_url.as_str() } else { geo.geo_url.as_str() };
         let entry = format!(
-            "{{\"status\":\"done\",\"f\":\"{}\",\"cover\":\"{}.webp\",\"full\":\"{}\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"target_url\":\"{}\",\"target_title\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"{}\",\"page\":{},\"rank\":{},\"has_aio\":{},\"aio_cited\":{},\"aio_cite_rank\":{},\"featured_snippet\":{},\"paa_cited\":{},\"ai_cited\":{},\"mp4_kb\":{},\"captcha_type\":\"\",\"captcha_status\":\"none\"}}",
+            "{{\"status\":\"done\",\"f\":\"{}\",\"cover\":\"{}.webp\",\"full\":\"{}\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"target_url\":\"{}\",\"target_title\":\"{}\",\"top_competitors\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"{}\",\"page\":{},\"rank\":{},\"has_aio\":{},\"aio_cited\":{},\"aio_cite_rank\":{},\"featured_snippet\":{},\"paa_cited\":{},\"ai_cited\":{},\"mp4_kb\":{},\"captcha_type\":\"\",\"captcha_status\":\"none\"}}",
             json_escape(&base),
             json_escape(&base),
             json_escape(&full_name),
@@ -1293,6 +1379,7 @@ fn record_one_keyword(
             json_escape(domain),
             json_escape(eff_target_url),
             json_escape(&found_title),
+            json_escape(&page1_tops),
             date_str,
             time_str,
             recorded_at,
@@ -1316,13 +1403,14 @@ fn record_one_keyword(
         let _ = fs::remove_file(&tmp_mp4);
         let comp_val = if company.is_empty() { domain } else { company };
         let entry = format!(
-            "{{\"status\":\"done\",\"f\":\"\",\"cover\":\"\",\"full\":\"\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"{} 前{}頁未進榜\",\"page\":0,\"rank\":0,\"has_aio\":{},\"aio_cited\":false,\"aio_cite_rank\":0,\"featured_snippet\":false,\"paa_cited\":false,\"ai_cited\":false,\"mp4_kb\":0,\"captcha_type\":\"\",\"captcha_status\":\"none\"}}",
+            "{{\"status\":\"done\",\"f\":\"\",\"cover\":\"\",\"full\":\"\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"top_competitors\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"{} 前{}頁未進榜\",\"page\":0,\"rank\":0,\"has_aio\":{},\"aio_cited\":false,\"aio_cite_rank\":0,\"featured_snippet\":false,\"paa_cited\":false,\"ai_cited\":false,\"mp4_kb\":0,\"captcha_type\":\"\",\"captcha_status\":\"none\"}}",
             json_escape(q),
             json_escape(q),
             gl,
             json_escape(city),
             json_escape(comp_val),
             json_escape(domain),
+            json_escape(&page1_tops),
             date_str,
             time_str,
             recorded_at,
@@ -1339,7 +1427,7 @@ fn record_one_keyword(
         let mp4_kb = fs::metadata(&final_mp4).map(|m| m.len() / 1024).unwrap_or(0);
         let comp_val = if company.is_empty() { domain } else { company };
         let entry = format!(
-            "{{\"status\":\"done\",\"f\":\"{}\",\"cover\":\"\",\"full\":\"\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"{} 前{}頁未進榜\",\"page\":0,\"rank\":0,\"has_aio\":{},\"aio_cited\":false,\"aio_cite_rank\":0,\"featured_snippet\":false,\"paa_cited\":false,\"ai_cited\":false,\"mp4_kb\":{},\"captcha_type\":\"\",\"captcha_status\":\"none\"}}",
+            "{{\"status\":\"done\",\"f\":\"{}\",\"cover\":\"\",\"full\":\"\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"top_competitors\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"{} 前{}頁未進榜\",\"page\":0,\"rank\":0,\"has_aio\":{},\"aio_cited\":false,\"aio_cite_rank\":0,\"featured_snippet\":false,\"paa_cited\":false,\"ai_cited\":false,\"mp4_kb\":{},\"captcha_type\":\"\",\"captcha_status\":\"none\"}}",
             json_escape(&base),
             json_escape(q),
             json_escape(q),
@@ -1347,6 +1435,7 @@ fn record_one_keyword(
             json_escape(city),
             json_escape(comp_val),
             json_escape(domain),
+            json_escape(&page1_tops),
             date_str,
             time_str,
             recorded_at,
@@ -1456,6 +1545,7 @@ fn auto_record_inner(query_str: &str) {
     let mut err_count = 0usize;
     for (i, (q, line_gl)) in parsed_tasks.iter().enumerate() {
         if REC_CANCEL.load(Ordering::Relaxed) {
+            close_live_chrome();
             send_status(&format!("ERR:已手動停止｜成功 {} / 略過 {} / 失敗 {}", ok_count, skip_count, err_count));
             return;
         }
@@ -1502,6 +1592,7 @@ fn auto_record_inner(query_str: &str) {
             }
             Err(err) => {
                 if REC_CANCEL.load(Ordering::Relaxed) {
+                    close_live_chrome();
                     send_status(&format!("ERR:已手動停止｜成功 {} / 略過 {} / 失敗 {}", ok_count, skip_count, err_count));
                     return;
                 }
@@ -1511,9 +1602,10 @@ fn auto_record_inner(query_str: &str) {
                     let mut sp = rest.splitn(2, '|');
                     let ct = sp.next().unwrap_or("google_sorry").to_string();
                     let cf = sp.next().unwrap_or("").to_string();
-                    let msg = format!("⚠️ 遇到 Google 真人驗證（{}），已自動止損停止", ct);
+                    let msg = format!("⚠️ 遇到 Google 真人驗證（{}），已自動止損暫停", ct);
                     (ct, "blocked".to_string(), cf, msg)
                 } else {
+                    close_live_chrome();
                     (String::new(), "none".to_string(), String::new(), err.clone())
                 };
                 let p_err = if cap_status == "blocked" {
@@ -1540,10 +1632,11 @@ fn auto_record_inner(query_str: &str) {
                 );
                 upsert_task_json(&out_dir, q, line_gl, &domain, &err_entry);
                 if cap_status == "blocked" {
-                    send_status(&format!("ERR:{}（可在 Chrome 手動驗證或更換網路後按「▶ 續跑」）", disp_err));
+                    send_status(&format!("ERR:{}（已保留畫面上的無痕視窗：你可親手於該視窗完成驗證後點「▶ 續跑未完成」直接沿用，或切換網路後續跑）", disp_err));
                     return;
                 }
                 if total == 1 {
+                    close_live_chrome();
                     send_status(&format!("ERR:{}", disp_err));
                     return;
                 }
@@ -1561,6 +1654,7 @@ fn auto_record_inner(query_str: &str) {
             let steps = (wait_ms / 500).max(1);
             for _ in 0..steps {
                 if REC_CANCEL.load(Ordering::Relaxed) {
+                    close_live_chrome();
                     send_status(&format!("ERR:已手動停止｜成功 {} / 略過 {} / 失敗 {}", ok_count, skip_count, err_count));
                     return;
                 }
@@ -1568,6 +1662,7 @@ fn auto_record_inner(query_str: &str) {
             }
         }
     }
+    close_live_chrome();
     send_status(&format!("DONE:全部 {} 筆執行完畢（成功 {} / 略過 {} / 失敗 {}）｜清單索引：{}/index.json", total, ok_count, skip_count, err_count, out_dir.display()));
 }
 
@@ -1720,7 +1815,7 @@ fn handle_http_client(mut stream: TcpStream) {
             unsafe { ez2_get_perm_flags(&mut ax, &mut sc, &mut ch, &mut ff) };
             let running = REC_RUNNING.load(Ordering::Acquire);
             let out = format!(
-                "{{\"ok\":true,\"version\":\"2.9.30\",\"ax\":{},\"screen\":{},\"chrome\":{},\"ffmpeg\":{},\"running\":{}}}",
+                "{{\"ok\":true,\"version\":\"2.9.31\",\"ax\":{},\"screen\":{},\"chrome\":{},\"ffmpeg\":{},\"running\":{}}}",
                 ax != 0, sc != 0, ch != 0, ff != 0, running
             );
             send_http(stream, "200 OK", "application/json", &out);
@@ -1795,6 +1890,11 @@ pub extern "C" fn ez2_start_http_api() {
             }
         }
     });
+}
+
+#[no_mangle]
+pub extern "C" fn ez2_cleanup_session() {
+    close_live_chrome();
 }
 
 #[no_mangle]
