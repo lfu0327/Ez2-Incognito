@@ -56,7 +56,8 @@ const BACKUP_KEEP: usize = 300;
 const SCHEMA_VERSION: u32 = 2;
 const APP_VERSION: &str = "2.9.34";
 const MIN_FREE_DISK_GB: f64 = 2.0;
-const DEFAULT_DAILY_CAP: usize = 200;
+/// v2.9.35 M14: Google result pages per day, all folders together.
+const DEFAULT_DAILY_CAP: usize = 400;
 
 // v2.9.34 P1-8: domain matching by hostname. Injected in front of every SERP script;
 // expects a `dom` variable (normalized domain, no www). Also used by tests/ (node).
@@ -164,12 +165,34 @@ fn free_disk_gb(path: &std::path::Path) -> Option<f64> {
 }
 
 /// Count today's finished/failed rows in index.json (for the daily cap).
-fn count_runs_today(out_dir: &PathBuf, today: &str) -> usize {
-    let txt = fs::read_to_string(out_dir.join("index.json")).unwrap_or_default();
-    let date_pat = format!("\"date\":\"{}\"", today);
-    txt.lines()
-        .filter(|l| l.contains(&date_pat) && !l.contains("\"status\":\"pending\""))
-        .count()
+/// v2.9.35 M14: the daily cap counts Google result pages actually loaded today,
+/// shared by every output folder (kept in Application Support), because that is
+/// what Google sees — not the number of rows in one folder's index.json.
+static DAILY_LOADS_LOCK: Mutex<()> = Mutex::new(());
+
+fn daily_loads_path() -> PathBuf {
+    app_support_dir().join("daily-google-loads.txt")
+}
+
+fn google_loads_today(today: &str) -> usize {
+    let _g = DAILY_LOADS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let txt = fs::read_to_string(daily_loads_path()).unwrap_or_default();
+    match txt.trim().split_once(' ') {
+        Some((d, n)) if d == today => n.trim().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn bump_google_loads() {
+    let today = now_parts().1;
+    let _g = DAILY_LOADS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let txt = fs::read_to_string(daily_loads_path()).unwrap_or_default();
+    let n: usize = match txt.trim().split_once(' ') {
+        Some((d, n)) if d == today => n.trim().parse().unwrap_or(0),
+        _ => 0,
+    };
+    let _ = fs::create_dir_all(app_support_dir());
+    let _ = fs::write(daily_loads_path(), format!("{} {}\n", today, n + 1));
 }
 
 /// Insert extra JSON members (`"a":1,"b":"x"`) before the closing brace of an object string.
@@ -446,7 +469,6 @@ fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str
         "--incognito".to_string(),
         format!("--user-data-dir={}", prof_dir),
         format!("--remote-debugging-port={}", port),
-        "--remote-allow-origins=*".to_string(),
         "--window-position=60,60".to_string(),
         "--window-size=1280,820".to_string(),
         "--no-first-run".to_string(),
@@ -671,19 +693,6 @@ fn validate_url(raw: &str) -> Result<Params, &'static str> {
     })
 }
 
-fn copy_to_clipboard(text: &str) -> bool {
-    if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
-        .stdin(Stdio::piped())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        return child.wait().map(|s| s.success()).unwrap_or(false);
-    }
-    false
-}
-
 fn show_dialog(msg: &str) {
     let script = format!(
         "display dialog \"{}\" buttons {{\"好\"}} default button 1 with title \"Ez2 無痕查看\"",
@@ -712,25 +721,6 @@ fn show_settings_dialog(msg: &str, pref_url: &str) {
     }
 }
 
-fn run_paste_and_enter() -> Result<(), String> {
-    let paste_and_enter = r#"
-tell application "Google Chrome" to activate
-tell application "System Events"
-    keystroke "v" using command down
-    delay 0.7
-    key code 36
-end tell
-"#;
-    let out = Command::new("/usr/bin/osascript")
-        .args(["-e", paste_and_enter])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(())
-}
-
 fn handle_url_inner(raw: &str) {
     let trimmed = raw.trim();
     if trimmed.to_ascii_lowercase().starts_with("ez2incognito://open-settings") {
@@ -748,53 +738,23 @@ fn handle_url_inner(raw: &str) {
         }
     };
 
-    if !cfg.rec {
-        let start = (cfg.p - 1) * 10;
-        // v2.9.34 P2-12: highlight the domain passed in `dom` (no hard-coded client).
-        let frag = if cfg.dom.is_empty() { String::new() } else { format!("#:~:text={}", cfg.dom) };
-        let url = format!(
-            "https://www.google.com/search?q={}&gl={}&hl={}&pws=0&start={}{}",
-            percent_encode(&cfg.q),
-            cfg.gl,
-            cfg.hl,
-            start,
-            frag
-        );
-        let _ = Command::new("/usr/bin/open")
-            .args(["-na", "Google Chrome", "--args", "--incognito", &url])
-            .status();
-        return;
-    }
-
-    let home_url = format!(
-        "https://www.google.com/?gl={}&hl={}&pws=0",
-        cfg.gl, cfg.hl
+    // v2.9.35 M4: both link kinds now open the search URL directly in a new
+    // incognito Chrome window. No clipboard change and no simulated Cmd+V/Enter,
+    // which could type into whatever window happened to be in front.
+    let start = if cfg.rec { 0 } else { (cfg.p - 1) * 10 };
+    // v2.9.34 P2-12: highlight the domain passed in `dom` (no hard-coded client).
+    let frag = if cfg.dom.is_empty() || cfg.rec { String::new() } else { format!("#:~:text={}", percent_encode(&cfg.dom)) };
+    let url = format!(
+        "https://www.google.com/search?q={}&gl={}&hl={}&pws=0&start={}{}",
+        percent_encode(&cfg.q),
+        cfg.gl,
+        cfg.hl,
+        start,
+        frag
     );
     let _ = Command::new("/usr/bin/open")
-        .args(["-na", "Google Chrome", "--args", "--incognito", &home_url])
+        .args(["-na", "Google Chrome", "--args", "--incognito", &url])
         .status();
-
-    let _ = copy_to_clipboard(&cfg.q);
-    thread::sleep(Duration::from_millis(650));
-    unsafe { ez2_show_incognito_red_box(6) };
-
-    thread::sleep(Duration::from_millis(2000));
-
-    if let Err(err) = run_paste_and_enter() {
-        if err.contains("1743") || err.contains("Apple events") {
-            show_settings_dialog(
-                "需要「自動化」權限才能控制按鍵。\n\n請點「前往系統設定」，在列表中允許「Ez2 無痕查看」控制 System Events。",
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
-            );
-        } else if err.contains("not allowed assistive access") || err.contains("1002") || err.contains("keystrokes") {
-            show_settings_dialog(
-                "需要「輔助使用」權限才能自動貼上關鍵字並按 Enter。\n\n請點「前往系統設定」，開啟「Ez2 無痕查看」的權限（若不在列表中可點左下角 + 從「應用程式」加入）。",
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-            );
-        } else {
-            show_dialog(&format!("自動輸入失敗：{}", err));
-        }
-    }
 }
 
 // --- Minimal HTTP + RFC6455 WebSocket CDP client (zero external crates) ---
@@ -1015,29 +975,64 @@ impl CdpWs {
     }
 }
 
-fn json_extract_value_str(cdp_resp: &str) -> Option<String> {
-    let key = "\"value\":\"";
-    let pos = cdp_resp.find(key)? + key.len();
-    let rest = &cdp_resp[pos..];
+fn read_hex4(chars: &mut std::str::Chars) -> Option<u32> {
+    let mut v = 0u32;
+    for _ in 0..4 {
+        v = v * 16 + chars.next()?.to_digit(16)?;
+    }
+    Some(v)
+}
+
+/// v2.9.35 M5: decode a JSON string body (the text right after the opening quote)
+/// with every escape, including \uXXXX surrogate pairs. Returns the value and
+/// whether the closing quote was reached.
+fn json_unescape_until_quote(rest: &str) -> (String, bool) {
     let mut out = String::new();
     let mut chars = rest.chars();
     while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(nc) = chars.next() {
-                match nc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    _ => out.push(nc),
-                }
-            }
-        } else if c == '"' {
-            return Some(out);
-        } else {
-            out.push(c);
+        match c {
+            '"' => return (out, true),
+            '\\' => match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('b') => out.push('\u{8}'),
+                Some('f') => out.push('\u{c}'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('u') => match read_hex4(&mut chars) {
+                    Some(hi) if (0xD800..0xDC00).contains(&hi) => {
+                        let mut look = chars.clone();
+                        let lo = if look.next() == Some('\\') && look.next() == Some('u') { read_hex4(&mut look) } else { None };
+                        match lo {
+                            Some(lo) if (0xDC00..0xE000).contains(&lo) => {
+                                chars = look;
+                                let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                            }
+                            _ => out.push('\u{FFFD}'),
+                        }
+                    }
+                    Some(cp) => out.push(char::from_u32(cp).unwrap_or('\u{FFFD}')),
+                    None => out.push('\u{FFFD}'),
+                },
+                Some(o) => out.push(o),
+                None => break,
+            },
+            _ => out.push(c),
         }
     }
-    None
+    (out, false)
+}
+
+fn json_extract_value_str(cdp_resp: &str) -> Option<String> {
+    let key = "\"value\":\"";
+    let pos = cdp_resp.find(key)? + key.len();
+    match json_unescape_until_quote(&cdp_resp[pos..]) {
+        (v, true) => Some(v),
+        _ => None,
+    }
 }
 
 fn slugify(s: &str) -> String {
@@ -1092,6 +1087,50 @@ fn stop_screencapture(sc: &mut ScProc) {
         }
         SC_PID.store(0, Ordering::Release);
     }
+}
+
+/// v2.9.35 M15: run a helper (ffmpeg/ffprobe) with a time limit; kill it on timeout.
+fn run_with_timeout(cmd: &mut Command, secs: u64) -> Option<std::process::Output> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
+            _ => {
+                log_rec(&format!("  helper timed out after {} s, killed", secs));
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// v2.9.35 M1: refuse a recording that is missing, empty or too short (typically
+/// the Screen Recording permission was lost after re-signing the app).
+fn check_recording(path: &std::path::Path) -> Result<(), String> {
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if size < 20 * 1024 {
+        return Err(format!(
+            "VIDEO_BAD:錄影檔沒有產生或只有 {} KB（多半是「螢幕錄製」權限失效，重新簽章後請到 系統設定 > 隱私權與安全性 > 螢幕錄製 重新勾選），這筆記成失敗",
+            size / 1024
+        ));
+    }
+    let probe = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"].iter().find(|p| std::path::Path::new(p).exists());
+    if let Some(fp) = probe {
+        let out = run_with_timeout(
+            Command::new(fp).args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"]).arg(path),
+            30,
+        );
+        if let Some(o) = out {
+            let dur: f64 = String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(-1.0);
+            if o.status.success() && (0.0..1.0).contains(&dur) {
+                return Err(format!("VIDEO_BAD:錄影檔只有 {:.1} 秒，判斷錄影失敗，這筆記成失敗", dur));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Stop a screencapture started by this app from outside the recording thread
@@ -1420,35 +1459,11 @@ fn extract_json_field_str(val: &str, key: &str) -> String {
     let Some(pos) = val.find(&pat) else {
         return String::new();
     };
-    let rest = &val[pos + pat.len()..];
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(nc) = chars.next() {
-                match nc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push(' '),
-                    'r' | 't' => {}
-                    'u' => {
-                        let hex: String = chars.by_ref().take(4).collect();
-                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                            if let Some(ch) = char::from_u32(code) {
-                                out.push(ch);
-                            }
-                        }
-                    }
-                    _ => out.push(nc),
-                }
-            }
-        } else if c == '"' {
-            break;
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    // single-line display value: newline → space, \r and \t dropped
+    json_unescape_until_quote(&val[pos + pat.len()..])
+        .0
+        .replace('\n', " ")
+        .replace(['\r', '\t'], "")
 }
 
 fn parse_geo_json(val: &str) -> GeoInfo {
@@ -1655,6 +1670,7 @@ fn record_one_keyword(
             let _ = fs::remove_file(&tmp_mp4);
             return Err("使用者手動停止".to_string());
         }
+        bump_google_loads();
         send_status(&format!("{} 掃描第 {} 頁…", idx_label, page));
         let _ = cdp.eval_js("window.scrollBy(0, Math.floor(80 + Math.random()*160));");
         thread::sleep(Duration::from_millis(jitter_ms(450, 1100)));
@@ -1847,6 +1863,13 @@ fn record_one_keyword(
         _ if any_geo => (0, 0, true),
         _ => (0, 0, false),
     };
+    if has_hit || !only_found {
+        if let Err(e) = check_recording(&tmp_mp4) {
+            log_rec(&e);
+            let _ = fs::remove_file(&tmp_mp4);
+            return Err(e.trim_start_matches("VIDEO_BAD:").to_string());
+        }
+    }
     if has_hit {
         let base = if save_page > 0 {
             format!("{}-{}-{}-p{}r{:02}", slug, gl, stamp, save_page, save_rank)
@@ -1863,7 +1886,8 @@ fn record_one_keyword(
         if let Some(ff) = ffmpeg_bin {
             send_status(&format!("{} 壓縮 MP4 影片中…", idx_label));
             let run_ff = |vf: &str| -> bool {
-                Command::new(ff)
+                // v2.9.35 M15: a stuck ffmpeg can no longer hang the whole batch.
+                run_with_timeout(Command::new(ff)
                     .args([
                         "-y",
                         "-i", tmp_mp4.to_str().unwrap_or(""),
@@ -1875,13 +1899,10 @@ fn record_one_keyword(
                         "-movflags", "+faststart",
                         "-an",
                         final_mp4.to_str().unwrap_or(""),
-                    ])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
+                    ]), 600)
+                    .map(|o| o.status.success())
                     .unwrap_or(false)
-                    && final_mp4.exists()
+                    && fs::metadata(&final_mp4).map(|m| m.len() > 0).unwrap_or(false)
             };
             // v2.9.34 P2-14c: optional burned-in caption (off by default). Falls back to
             // the plain encode if the font or ffmpeg's drawtext filter is unavailable.
@@ -2237,9 +2258,10 @@ fn auto_record_inner(query_str: &str) {
         if !egress.is_empty() && !gl_matches_country(line_gl, &egress) {
             send_status(&format!("{} ⚠️ 出口 IP 在 {}，但這筆查的是 {}：結果可能不是當地實際排名", idx_label, egress, line_gl.to_uppercase()));
         }
-        if count_runs_today(&out_dir, &today_str) >= daily_cap {
+        let loads_today = google_loads_today(&now_parts().1);
+        if loads_today + 1 > daily_cap {
             close_live_chrome();
-            send_status(&format!("ERR:今天已錄 {} 筆，達到每日上限 {} 筆，為降低被 Google 判定異常流量已停止（可在設定調整）｜成功 {} / 略過 {} / 失敗 {}", daily_cap, daily_cap, ok_count, skip_count, err_count));
+            send_status(&format!("ERR:今天已載入 {} 個 Google 搜尋頁，達到每日上限 {} 頁（所有資料夾合計），為降低被 Google 判定異常流量已停止（可在設定調整）｜成功 {} / 略過 {} / 失敗 {}", loads_today, daily_cap, ok_count, skip_count, err_count));
             return;
         }
         match record_one_keyword(q, &company, &domain, line_gl, hl, eff_city, eff_uule.as_deref(), &proxy, max_pages, only_found, &out_dir, &idx_label, &opts) {
@@ -2397,13 +2419,43 @@ fn send_http_cors(mut stream: TcpStream, status: &str, ctype: &str, body: &str, 
     let _ = stream.flush();
 }
 
+fn rec_logs_json() -> String {
+    let running = REC_RUNNING.load(Ordering::Acquire);
+    let m = REC_LOGS.get_or_init(|| Mutex::new(Vec::new()));
+    let logs_json = if let Ok(v) = m.lock() {
+        v.iter().map(|s| format!("\"{}\"", json_escape(s))).collect::<Vec<_>>().join(",")
+    } else {
+        String::new()
+    };
+    format!("{{\"running\":{},\"logs\":[{}]}}", running, logs_json)
+}
+
+/// v2.9.35 M7: the wizard reads the logs through the app (message handler) instead
+/// of the HTTP API. Caller frees the string with ez2_free_string.
+#[no_mangle]
+pub extern "C" fn ez2_rec_logs_json() -> *mut c_char {
+    CString::new(rec_logs_json().replace('\0', "")).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `p` must come from ez2_rec_logs_json (or be null).
+#[no_mangle]
+pub unsafe extern "C" fn ez2_free_string(p: *mut c_char) {
+    if !p.is_null() {
+        drop(CString::from_raw(p));
+    }
+}
+
 fn json_to_query(body: &str) -> String {
     let t = body.trim();
     if !t.starts_with('{') {
         return t.to_string();
     }
     let mut pairs: Vec<String> = Vec::new();
-    for key in ["q", "domain", "gl", "company", "maxPages", "city", "proxy", "skipMode", "onlyFound", "outDir"] {
+    for key in [
+        "q", "domain", "gl", "company", "maxPages", "city", "proxy", "skipMode", "onlyFound", "outDir", "hlMode", "hl", "overlay",
+        "dailyCap",
+    ] {
         let pat_k = format!("\"{}\"", key);
         let mut search_from = 0usize;
         while let Some(pos) = t[search_from..].find(&pat_k) {
@@ -2415,34 +2467,7 @@ fn json_to_query(body: &str) -> String {
             }
             let after_colon = after_k[1..].trim_start();
             if after_colon.starts_with('"') {
-                let mut val = String::new();
-                let mut chars = after_colon[1..].chars();
-                while let Some(c) = chars.next() {
-                    if c == '\\' {
-                        if let Some(nc) = chars.next() {
-                            match nc {
-                                'n' => val.push('\n'),
-                                'r' => {}
-                                't' => val.push('\t'),
-                                '"' => val.push('"'),
-                                '\\' => val.push('\\'),
-                                'u' => {
-                                    let hex: String = chars.by_ref().take(4).collect();
-                                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                                        if let Some(ch) = char::from_u32(code) {
-                                            val.push(ch);
-                                        }
-                                    }
-                                }
-                                _ => val.push(nc),
-                            }
-                        }
-                    } else if c == '"' {
-                        break;
-                    } else {
-                        val.push(c);
-                    }
-                }
+                let val = json_unescape_until_quote(&after_colon[1..]).0.replace('\r', "");
                 pairs.push(format!("{}={}", key, percent_encode(&val)));
             } else {
                 let end = after_colon
@@ -2539,14 +2564,10 @@ fn handle_http_client(mut stream: TcpStream) {
             send_http_cors(stream, "200 OK", "application/json", &out, wizard_origin);
         }
         ("GET", "/status") => {
+            // v2.9.35 M7: logs (keywords, folders) only with the token; any page,
+            // including Origin: null sandboxes, sees just the running flag.
             let running = REC_RUNNING.load(Ordering::Acquire);
-            let m = REC_LOGS.get_or_init(|| Mutex::new(Vec::new()));
-            let logs_json = if let Ok(v) = m.lock() {
-                v.iter().map(|s| format!("\"{}\"", json_escape(s))).collect::<Vec<_>>().join(",")
-            } else {
-                String::new()
-            };
-            let out = format!("{{\"running\":{},\"logs\":[{}]}}", running, logs_json);
+            let out = if token_ok { rec_logs_json() } else { format!("{{\"running\":{}}}", running) };
             send_http_cors(stream, "200 OK", "application/json", &out, wizard_origin);
         }
         (_, "/stop") | (_, "/record") | (_, "/results") if !matches!((method, path), ("POST", "/stop") | ("POST", "/record") | ("GET", "/results")) => {
@@ -2821,6 +2842,28 @@ mod tests {
         assert_eq!(normalize_gl("t1"), None);
     }
 
+    #[test]
+    fn json_string_decoding_handles_all_escapes() {
+        let r = "{\"result\":{\"value\":\"a\\tb\\u4e2d\\u6587\\ud83d\\ude00\\/\\\"x\\\\\"}}";
+        assert_eq!(json_extract_value_str(r).as_deref(), Some("a\tb中文😀/\"x\\"));
+        assert_eq!(extract_json_field_str("{\"t\":\"l1\\nl2\\t\\u00e9\"}", "t"), "l1 l2é");
+        // lone surrogate → replacement char, not a panic
+        assert_eq!(json_extract_value_str("\"value\":\"\\ud83dz\"").as_deref(), Some("\u{FFFD}z"));
+        // unterminated string → None
+        assert_eq!(json_extract_value_str("\"value\":\"abc"), None);
+    }
+
+    #[test]
+    fn json_to_query_keeps_v2934_keys() {
+        let q = json_to_query("{\"q\":\"a\\nb\",\"domain\":\"x.com\",\"hlMode\":\"manual\",\"hl\":\"ja\",\"overlay\":true,\"dailyCap\":50}");
+        let p = parse_query(&q);
+        assert_eq!(p.get("q").map(String::as_str), Some("a\nb"));
+        assert_eq!(p.get("hlMode").map(String::as_str), Some("manual"));
+        assert_eq!(p.get("hl").map(String::as_str), Some("ja"));
+        assert_eq!(p.get("overlay").map(String::as_str), Some("true"));
+        assert_eq!(p.get("dailyCap").map(String::as_str), Some("50"));
+    }
+
     fn http(req: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2864,6 +2907,12 @@ mod tests {
             assert!(r.starts_with("HTTP/1.1 403"), "{}", r);
             let r = http(&format!("GET /results HTTP/1.1\r\nX-Ez2-Token: {}\r\n\r\n", tok));
             assert!(r.starts_with("HTTP/1.1 200"), "{}", r);
+            // status: logs only with the token (M7)
+            send_status("secret-keyword-log-line");
+            let r = http("GET /status HTTP/1.1\r\nOrigin: null\r\n\r\n");
+            assert!(r.contains("\"running\":") && !r.contains("secret-keyword"), "{}", r);
+            let r = http(&format!("GET /status HTTP/1.1\r\nX-Ez2-Token: {}\r\n\r\n", tok));
+            assert!(r.contains("secret-keyword"), "{}", r);
             // stop with token works
             let r = http(&format!("POST /stop HTTP/1.1\r\nX-Ez2-Token: {}\r\nContent-Length: 0\r\n\r\n", tok));
             assert!(r.starts_with("HTTP/1.1 200"), "{}", r);
