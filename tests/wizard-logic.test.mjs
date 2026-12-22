@@ -20,8 +20,8 @@ const constSrc = (name) => {
   if (!m) throw new Error(`missing const ${name}`);
   return m[0];
 };
-const src = [constSrc('HL_AUTO'), ...['hlForGl', 'absRankOf', 'isDoneRec', 'computeLatestWithDelta', 'escJsQ'].map(fnSrc)].join('\n');
-const api = new Function(`${src}; return {hlForGl, absRankOf, isDoneRec, computeLatestWithDelta, escJsQ};`)();
+const src = [constSrc('HL_AUTO'), ...['hlForGl', 'absRankOf', 'isDoneRec', 'computeLatestWithDelta', 'escJsQ', 'stampManualEdit'].map(fnSrc)].join('\n');
+const api = new Function(`${src}; return {hlForGl, absRankOf, isDoneRec, computeLatestWithDelta, escJsQ, stampManualEdit};`)();
 
 let n = 0;
 const t = (name, fn) => { fn(); n++; };
@@ -68,5 +68,26 @@ t('escJsQ safe inside onclick="…"', () => {
   assert.ok(!/["<>]/.test(out));
   assert.ok(!/\n/.test(out));
   assert.ok(out.includes("\\'"));
+});
+t('manual rank edit drops stale abs_rank and marks the row', () => {
+  const old = { q: 'k', gl: 'tw', page: 2, rank: 3, abs_rank: 11, sha256: 'x', top_competitors: [1], f: 'a' };
+  const rec = api.stampManualEdit({ ...old, page: 1, rank: 4 }, old, false);
+  assert.equal(rec.abs_rank, undefined);
+  assert.equal(rec.top_competitors, undefined);
+  assert.equal(rec.sha256, 'x'); // same video file → its hash still holds
+  assert.equal(rec.manual, true);
+  assert.ok(rec.edited_at);
+  assert.equal(api.absRankOf(rec), 4);
+});
+t('note-only edit keeps measured fields; new file drops sha256', () => {
+  const old = { q: 'k', gl: 'tw', page: 2, rank: 3, abs_rank: 11, sha256: 'x', f: 'a' };
+  const same = api.stampManualEdit({ ...old, city: 'x' }, old, false);
+  assert.equal(same.abs_rank, 11);
+  assert.equal(same.manual, undefined);
+  const nf = api.stampManualEdit({ ...old, f: 'b' }, old, false);
+  assert.equal(nf.sha256, undefined);
+  assert.equal(nf.manual, true);
+  const added = api.stampManualEdit({ q: 'n', gl: 'us', page: 1, rank: 1 }, {}, true);
+  assert.equal(added.manual, true);
 });
 console.log(`wizard-logic: ${n} tests passed`);
