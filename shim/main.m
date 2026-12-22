@@ -1,0 +1,763 @@
+#import <Cocoa/Cocoa.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <WebKit/WebKit.h>
+
+extern void ez2_handle_url(const char *url);
+extern void ez2_start_auto_record(const char *query);
+extern void ez2_stop_auto_record(void);
+extern void ez2_start_http_api(void);
+extern void ez2_show_info(void);
+
+static BOOL has_ffmpeg(void);
+
+void ez2_get_perm_flags(int *ax, int *sc, int *ch, int *ff) {
+    if (ax) *ax = AXIsProcessTrusted() ? 1 : 0;
+    if (sc) *sc = CGPreflightScreenCaptureAccess() ? 1 : 0;
+    if (ch) *ch = [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"] ? 1 : 0;
+    if (ff) *ff = has_ffmpeg() ? 1 : 0;
+}
+
+static NSWindow *gRedBoxWin = nil;
+static NSWindow *gTargetBoxWin = nil;
+static NSWindow *gWizWin = nil;
+static WKWebView *gWizWebView = nil;
+
+int ez2_get_chrome_bounds(int *ox, int *oy, int *ow, int *oh) {
+    // Activate Chrome cleanly on the main thread (no Accessibility/AppleEvents needed)
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.google.Chrome"];
+        for (NSRunningApplication *app in apps) {
+            [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+        }
+    });
+    usleep(250000);
+    CFArrayRef winList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!winList) return 0;
+    CGRect chromeRect = CGRectZero;
+    BOOL found = NO;
+    CFIndex count = CFArrayGetCount(winList);
+    for (CFIndex i = 0; i < count; i++) {
+        NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(winList, i);
+        NSString *owner = info[(id)kCGWindowOwnerName];
+        NSNumber *layer = info[(id)kCGWindowLayer];
+        if ([owner isEqualToString:@"Google Chrome"] && [layer intValue] == 0) {
+            NSDictionary *b = info[(id)kCGWindowBounds];
+            if (b && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)b, &chromeRect)) {
+                if (chromeRect.size.width > 300 && chromeRect.size.height > 300) {
+                    found = YES;
+                    break;
+                }
+            }
+        }
+    }
+    CFRelease(winList);
+    if (!found) return 0;
+    if (ox) *ox = (int)chromeRect.origin.x;
+    if (oy) *oy = (int)chromeRect.origin.y;
+    if (ow) *ow = (int)chromeRect.size.width;
+    if (oh) *oh = (int)chromeRect.size.height;
+    return 1;
+}
+
+void ez2_rec_status(const char *msg) {
+    if (!msg) return;
+    NSString *str = [NSString stringWithUTF8String:msg];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gWizWebView) return;
+        NSString *esc = [[str stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
+                         stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
+        NSString *js = [NSString stringWithFormat:@"if(window.onRecStatus)onRecStatus('%@');", esc];
+        [gWizWebView evaluateJavaScript:js completionHandler:nil];
+    });
+}
+
+void ez2_show_target_red_box(int x, int y, int w, int h, const char *label, int seconds) {
+    NSString *lbl = label ? [NSString stringWithUTF8String:label] : @"✅ 找到標的物";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CGFloat mainH = NSScreen.screens.firstObject.frame.size.height;
+        CGFloat pad = 8.0;
+        CGFloat bx = x - pad;
+        CGFloat by = y - pad;
+        CGFloat bw = w + pad * 2;
+        CGFloat bh = h + pad * 2;
+        CGFloat badgeH = 26.0;
+        CGFloat totalH = bh + badgeH;
+        CGFloat cocoaY = mainH - (by + bh);
+
+        NSRect frame = NSMakeRect(bx, cocoaY, bw, totalH);
+        if (gTargetBoxWin) {
+            [gTargetBoxWin close];
+            gTargetBoxWin = nil;
+        }
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
+                                                    styleMask:NSWindowStyleMaskBorderless
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        [win setOpaque:NO];
+        [win setReleasedWhenClosed:NO];
+        [win setBackgroundColor:[NSColor clearColor]];
+        [win setLevel:NSFloatingWindowLevel + 2];
+        [win setIgnoresMouseEvents:YES];
+        [win setHasShadow:NO];
+
+        NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, bw, totalH)];
+        NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, bw, bh)];
+        [box setWantsLayer:YES];
+        box.layer.borderColor = [NSColor colorWithRed:0.94 green:0.18 blue:0.18 alpha:1.0].CGColor;
+        box.layer.borderWidth = 6.0;
+        box.layer.cornerRadius = 10.0;
+        box.layer.backgroundColor = [NSColor colorWithRed:0.94 green:0.18 blue:0.18 alpha:0.09].CGColor;
+        [root addSubview:box];
+
+        NSTextField *tag = [[NSTextField alloc] initWithFrame:NSMakeRect(4, bh + 2, MIN(bw, 240), 22)];
+        [tag setStringValue:lbl];
+        [tag setEditable:NO];
+        [tag setBezeled:NO];
+        [tag setDrawsBackground:YES];
+        [tag setBackgroundColor:[NSColor colorWithRed:0.94 green:0.18 blue:0.18 alpha:1.0]];
+        [tag setTextColor:[NSColor whiteColor]];
+        [tag setFont:[NSFont boldSystemFontOfSize:12.5]];
+        [tag setWantsLayer:YES];
+        tag.layer.cornerRadius = 5.0;
+        tag.layer.masksToBounds = YES;
+        [root addSubview:tag];
+
+        [win setContentView:root];
+        [win orderFrontRegardless];
+        gTargetBoxWin = win;
+
+        __block int ticks = 0;
+        int maxTicks = seconds * 2;
+        [NSTimer scheduledTimerWithTimeInterval:0.35 repeats:YES block:^(NSTimer * _Nonnull timer) {
+            ticks++;
+            if (gTargetBoxWin != win || ticks >= maxTicks) {
+                [timer invalidate];
+                if (gTargetBoxWin == win) {
+                    [win close];
+                    gTargetBoxWin = nil;
+                }
+                return;
+            }
+            if (ticks <= 4) {
+                [box setAlphaValue:(ticks % 2 == 0) ? 1.0 : 0.25];
+            } else {
+                [box setAlphaValue:1.0];
+            }
+        }];
+    });
+}
+
+static BOOL has_ffmpeg(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    return [fm fileExistsAtPath:@"/opt/homebrew/bin/ffmpeg"] || [fm fileExistsAtPath:@"/usr/local/bin/ffmpeg"];
+}
+
+static void run_install_ffmpeg(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *brew = [fm fileExistsAtPath:@"/opt/homebrew/bin/brew"] ? @"/opt/homebrew/bin/brew"
+                   : ([fm fileExistsAtPath:@"/usr/local/bin/brew"] ? @"/usr/local/bin/brew" : nil);
+    if (brew) {
+        NSString *cmd = [NSString stringWithFormat:@"%@ install ffmpeg", brew];
+        NSString *osa = [NSString stringWithFormat:@"tell application \"Terminal\" to do script \"%@\"", cmd];
+        NSAppleScript *sc = [[NSAppleScript alloc] initWithSource:osa];
+        [sc executeAndReturnError:nil];
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:@"/System/Applications/Utilities/Terminal.app"]];
+    } else {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://brew.sh"]];
+    }
+}
+
+static void prompt_accessibility_if_needed(void) {
+    NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
+    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+}
+
+void ez2_show_incognito_red_box(int seconds) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CFArrayRef winList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+        if (!winList) return;
+
+        CGRect chromeRect = CGRectZero;
+        BOOL found = NO;
+        CFIndex count = CFArrayGetCount(winList);
+        for (CFIndex i = 0; i < count; i++) {
+            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(winList, i);
+            NSString *owner = info[(id)kCGWindowOwnerName];
+            NSNumber *layer = info[(id)kCGWindowLayer];
+            if ([owner isEqualToString:@"Google Chrome"] && [layer intValue] == 0) {
+                NSDictionary *b = info[(id)kCGWindowBounds];
+                if (b && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)b, &chromeRect)) {
+                    if (chromeRect.size.width > 200 && chromeRect.size.height > 200) {
+                        found = YES;
+                        break;
+                    }
+                }
+            }
+        }
+        CFRelease(winList);
+        if (!found) return;
+
+        CGFloat mainH = NSScreen.screens.firstObject.frame.size.height;
+        CGFloat boxW = 136.0;
+        CGFloat boxH = 44.0;
+        CGFloat qx = chromeRect.origin.x + chromeRect.size.width - boxW - 10.0;
+        CGFloat qy = chromeRect.origin.y + 35.0;
+        CGFloat cocoaY = mainH - (qy + boxH);
+
+        NSRect frame = NSMakeRect(qx, cocoaY, boxW, boxH);
+        if (gRedBoxWin) {
+            [gRedBoxWin close];
+            gRedBoxWin = nil;
+        }
+        NSWindow *w = [[NSWindow alloc] initWithContentRect:frame
+                                                  styleMask:NSWindowStyleMaskBorderless
+                                                    backing:NSBackingStoreBuffered
+                                                      defer:NO];
+        [w setOpaque:NO];
+        [w setReleasedWhenClosed:NO];
+        [w setBackgroundColor:[NSColor clearColor]];
+        [w setLevel:NSFloatingWindowLevel + 1];
+        [w setIgnoresMouseEvents:YES];
+        [w setHasShadow:NO];
+
+        NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, boxW, boxH)];
+        [v setWantsLayer:YES];
+        v.layer.borderColor = [NSColor colorWithRed:0.94 green:0.22 blue:0.22 alpha:1.0].CGColor;
+        v.layer.borderWidth = 6.0;
+        v.layer.cornerRadius = 10.0;
+        v.layer.backgroundColor = [NSColor colorWithRed:0.94 green:0.22 blue:0.22 alpha:0.10].CGColor;
+        [w setContentView:v];
+        [w orderFrontRegardless];
+        gRedBoxWin = w;
+
+        __block int ticks = 0;
+        int maxTicks = seconds * 2;
+        [NSTimer scheduledTimerWithTimeInterval:0.45 repeats:YES block:^(NSTimer * _Nonnull timer) {
+            ticks++;
+            if (gRedBoxWin != w || ticks >= maxTicks) {
+                [timer invalidate];
+                if (gRedBoxWin == w) {
+                    [w close];
+                    gRedBoxWin = nil;
+                }
+                return;
+            }
+            BOOL on = (ticks % 2 == 0);
+            [v setAlphaValue:on ? 1.0 : 0.15];
+        }];
+    });
+}
+
+@interface AppDelegate : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate>
+@property (nonatomic, assign) BOOL handledURL;
+@property (nonatomic, copy) NSString *pendingInitJS;
+@property (nonatomic, assign) NSRect savedPreMaxFrame;
+@property (nonatomic, assign) BOOL hasSavedPreMaxFrame;
+@end
+
+@implementation AppDelegate
+
+- (void)applicationWillFinishLaunching:(NSNotification *)notification {
+    NSAppleEventManager *mgr = [NSAppleEventManager sharedAppleEventManager];
+    [mgr setEventHandler:self
+             andSelector:@selector(handleGetURLEvent:withReplyEvent:)
+           forEventClass:kInternetEventClass
+              andEventID:kAEGetURL];
+}
+
+- (void)handleGetURLEvent:(NSAppleEventDescriptor *)event
+           withReplyEvent:(NSAppleEventDescriptor *)replyEvent {
+    self.handledURL = YES;
+    NSString *urlStr = [[event paramDescriptorForKeyword:keyDirectObject] stringValue];
+    if (urlStr != nil) {
+        NSString *urlCopy = [urlStr copy];
+        if ([[urlCopy lowercaseString] hasPrefix:@"ez2incognito://record?"]) {
+            NSString *qstr = [urlCopy substringFromIndex:[@"ez2incognito://record?" length]];
+            BOOL authorized = AXIsProcessTrusted();
+            BOOL screenOk = CGPreflightScreenCaptureAccess();
+            BOOL chromeOk = [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
+            if (!chromeOk) {
+                NSAlert *al = [[NSAlert alloc] init];
+                [al setMessageText:@"缺少相依程式：Google Chrome"];
+                [al setInformativeText:@"「Ez2 無痕查看」需要 Google Chrome 才能開啟無痕搜尋與自動錄影。\n\n是否同意立即前往下載並安裝 Google Chrome？"];
+                [al addButtonWithTitle:@"同意安裝 Google Chrome"];
+                [al addButtonWithTitle:@"稍後再說"];
+                if ([al runModal] == NSAlertFirstButtonReturn) {
+                    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://www.google.com/chrome/"]];
+                }
+            }
+            [self showSetupWizardWindow:authorized screenOk:screenOk expand:YES reason:@"由報告 HTML 帶入自動錄影"];
+            NSString *esc = [[qstr stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
+                             stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
+            self.pendingInitJS = [NSString stringWithFormat:@"if(window.initLaunchState)initLaunchState(%@,%@,'由報告 HTML 帶入自動錄影',%@);if(window.openRecordFromQuery)openRecordFromQuery('%@');",
+                                  authorized ? @"true" : @"false",
+                                  @"true",
+                                  screenOk ? @"true" : @"false",
+                                  esc];
+            return;
+        }
+        if (!AXIsProcessTrusted()) {
+            prompt_accessibility_if_needed();
+        }
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            const char *cUrl = [urlCopy UTF8String];
+            ez2_handle_url(cUrl);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (!gWizWin) [NSApp terminate:nil];
+            });
+        });
+    } else {
+        [NSApp terminate:nil];
+    }
+}
+
+- (void)showSetupWizardWindow:(BOOL)authorized screenOk:(BOOL)screenOk expand:(BOOL)expand reason:(NSString *)reason {
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [NSApp activateIgnoringOtherApps:YES];
+
+    NSString *wizPath = [[NSBundle mainBundle] pathForResource:@"wizard" ofType:@"html"];
+    if (!wizPath) {
+        [NSApp terminate:nil];
+        return;
+    }
+
+    WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+    [cfg.userContentController addScriptMessageHandler:self name:@"ez2"];
+
+    NSRect frame = expand ? NSMakeRect(0, 0, 780, 740) : NSMakeRect(0, 0, 520, 175);
+    NSWindow *w = [[NSWindow alloc] initWithContentRect:frame
+                                              styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
+                                                backing:NSBackingStoreBuffered
+                                                  defer:NO];
+    [w setTitle:@"Ez2 無痕查看 · v2.9.30"];
+    [w setContentMinSize:NSMakeSize(520, 175)];
+    [w center];
+    [w setDelegate:self];
+
+    WKWebView *wv = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
+    [wv setNavigationDelegate:self];
+    [wv setUIDelegate:self];
+    NSURL *fileURL = [NSURL fileURLWithPath:wizPath];
+    [wv loadFileURL:fileURL allowingReadAccessToURL:[NSURL fileURLWithPath:NSHomeDirectory()]];
+
+    [w setContentView:wv];
+    [w makeKeyAndOrderFront:nil];
+    gWizWin = w;
+    gWizWebView = wv;
+
+    NSString *cerPath = [[NSBundle mainBundle] pathForResource:@"Ez2LocalSign" ofType:@"cer"];
+    BOOL certOk = NO;
+    if (cerPath) {
+        NSTask *vt = [[NSTask alloc] init];
+        [vt setLaunchPath:@"/usr/bin/security"];
+        [vt setArguments:@[@"verify-cert", @"-c", cerPath, @"-p", @"codeSign"]];
+        [vt setStandardOutput:[NSPipe pipe]];
+        [vt setStandardError:[NSPipe pipe]];
+        @try { [vt launch]; [vt waitUntilExit]; certOk = ([vt terminationStatus] == 0); } @catch (NSException *e) {}
+    }
+    self.pendingInitJS = [NSString stringWithFormat:@"if(window.initLaunchState)initLaunchState(%@,%@,'%@',%@,%@,%@,%@);",
+                          authorized ? @"true" : @"false",
+                          expand ? @"true" : @"false",
+                          [reason stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"],
+                          screenOk ? @"true" : @"false",
+                          [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"] ? @"true" : @"false",
+                          has_ffmpeg() ? @"true" : @"false",
+                          certOk ? @"true" : @"false"];
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    if (self.pendingInitJS) {
+        [webView evaluateJavaScript:self.pendingInitJS completionHandler:nil];
+        self.pendingInitJS = nil;
+    }
+}
+
+- (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(WKWindowFeatures *)windowFeatures {
+    NSURL *u = navigationAction.request.URL;
+    if (u && ([u.scheme isEqualToString:@"https"] || [u.scheme isEqualToString:@"http"])) {
+        [[NSWorkspace sharedWorkspace] openURL:u];
+    }
+    return nil;
+}
+
+- (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completionHandler {
+    NSAlert *al = [[NSAlert alloc] init];
+    [al setMessageText:message ?: @""];
+    [al addButtonWithTitle:@"確定"];
+    [al runModal];
+    if (completionHandler) completionHandler();
+}
+
+- (void)webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))completionHandler {
+    NSAlert *al = [[NSAlert alloc] init];
+    [al setMessageText:message ?: @""];
+    [al addButtonWithTitle:@"確定"];
+    [al addButtonWithTitle:@"取消"];
+    BOOL ok = ([al runModal] == NSAlertFirstButtonReturn);
+    if (completionHandler) completionHandler(ok);
+}
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    NSString *body = [message.body isKindOfClass:[NSString class]] ? message.body : @"";
+    if ([body isEqualToString:@"openSettings"]) {
+        prompt_accessibility_if_needed();
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
+        if (gWizWin) {
+            NSRect vf = NSScreen.mainScreen.visibleFrame;
+            CGFloat dw = 390.0;
+            CGFloat dh = MIN(800.0, vf.size.height - 30.0);
+            NSRect dockFrame = NSMakeRect(vf.origin.x + vf.size.width - dw - 14.0,
+                                          vf.origin.y + (vf.size.height - dh) / 2.0,
+                                          dw, dh);
+            [gWizWin setLevel:NSFloatingWindowLevel];
+            [gWizWin setTitle:@"Ez2 無痕查看 · 懸浮對照"];
+            [gWizWin setContentMinSize:NSMakeSize(360, 420)];
+            [gWizWin setFrame:dockFrame display:YES animate:YES];
+        }
+        if (gWizWebView) {
+            [gWizWebView evaluateJavaScript:@"if(window.enterDockMode)enterDockMode();" completionHandler:nil];
+        }
+    } else if ([body isEqualToString:@"reqScreenPerm"]) {
+        CGRequestScreenCaptureAccess();
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
+    } else if ([body isEqualToString:@"recheckPerms"]) {
+        BOOL ax = AXIsProcessTrusted();
+        BOOL sc = CGPreflightScreenCaptureAccess();
+        BOOL ch = [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
+        BOOL ff = has_ffmpeg();
+        NSString *cerPath = [[NSBundle mainBundle] pathForResource:@"Ez2LocalSign" ofType:@"cer"];
+        BOOL certOk = NO;
+        if (cerPath) {
+            NSTask *vt = [[NSTask alloc] init];
+            [vt setLaunchPath:@"/usr/bin/security"];
+            [vt setArguments:@[@"verify-cert", @"-c", cerPath, @"-p", @"codeSign"]];
+            [vt setStandardOutput:[NSPipe pipe]];
+            [vt setStandardError:[NSPipe pipe]];
+            @try { [vt launch]; [vt waitUntilExit]; certOk = ([vt terminationStatus] == 0); } @catch (NSException *e) {}
+        }
+        NSString *js = [NSString stringWithFormat:@"if(window.updatePerms)updatePerms(%@,%@,true,%@,%@,%@);",
+                        ax ? @"true" : @"false", sc ? @"true" : @"false", ch ? @"true" : @"false", ff ? @"true" : @"false", certOk ? @"true" : @"false"];
+        if (gWizWebView) [gWizWebView evaluateJavaScript:js completionHandler:nil];
+    } else if ([body isEqualToString:@"installTrustCert"]) {
+        NSString *cerPath = [[NSBundle mainBundle] pathForResource:@"Ez2LocalSign" ofType:@"cer"];
+        if (!cerPath) return;
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            NSString *kc = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Keychains/login.keychain-db"];
+            NSTask *at = [[NSTask alloc] init];
+            [at setLaunchPath:@"/usr/bin/security"];
+            [at setArguments:@[@"add-trusted-cert", @"-r", @"trustRoot", @"-p", @"codeSign", @"-k", kc, cerPath]];
+            @try { [at launch]; [at waitUntilExit]; } @catch (NSException *e) {}
+            NSTask *vt = [[NSTask alloc] init];
+            [vt setLaunchPath:@"/usr/bin/security"];
+            [vt setArguments:@[@"verify-cert", @"-c", cerPath, @"-p", @"codeSign"]];
+            [vt setStandardOutput:[NSPipe pipe]];
+            [vt setStandardError:[NSPipe pipe]];
+            BOOL ok = NO;
+            @try { [vt launch]; [vt waitUntilExit]; ok = ([vt terminationStatus] == 0); } @catch (NSException *e) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (gWizWebView) {
+                    NSString *js = [NSString stringWithFormat:@"if(window.onCertChecked)onCertChecked(%@);", ok ? @"true" : @"false"];
+                    [gWizWebView evaluateJavaScript:js completionHandler:nil];
+                }
+            });
+        });
+    } else if ([body isEqualToString:@"installChrome"]) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://www.google.com/chrome/"]];
+    } else if ([body isEqualToString:@"installFfmpeg"]) {
+        run_install_ffmpeg();
+    } else if ([body hasPrefix:@"startRecord:"]) {
+        NSString *qstr = [body substringFromIndex:[@"startRecord:" length]];
+        ez2_start_auto_record([qstr UTF8String]);
+    } else if ([body isEqualToString:@"stopRecord"]) {
+        ez2_stop_auto_record();
+    } else if ([body hasPrefix:@"loadIndex:"]) {
+        NSString *dir = [[body substringFromIndex:[@"loadIndex:" length]] stringByExpandingTildeInPath];
+        NSString *idxPath = [dir stringByAppendingPathComponent:@"index.json"];
+        NSData *data = [NSData dataWithContentsOfFile:idxPath];
+        NSData *outData = data;
+        if (data) {
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([obj isKindOfClass:[NSArray class]]) {
+                NSFileManager *fm = [NSFileManager defaultManager];
+                NSMutableArray *enriched = [NSMutableArray arrayWithCapacity:[(NSArray *)obj count]];
+                for (id item in (NSArray *)obj) {
+                    if (![item isKindOfClass:[NSDictionary class]]) continue;
+                    NSMutableDictionary *d = [item mutableCopy];
+                    NSMutableArray *miss = [NSMutableArray array];
+                    NSString *f = [d[@"f"] isKindOfClass:[NSString class]] ? d[@"f"] : @"";
+                    NSString *cov = [d[@"cover"] isKindOfClass:[NSString class]] ? d[@"cover"] : @"";
+                    NSString *full = [d[@"full"] isKindOfClass:[NSString class]] ? d[@"full"] : @"";
+                    if (f.length > 0 && ![fm fileExistsAtPath:[dir stringByAppendingPathComponent:[f stringByAppendingString:@".mp4"]]]) {
+                        [miss addObject:[f stringByAppendingString:@".mp4"]];
+                    }
+                    if (cov.length > 0 && ![fm fileExistsAtPath:[dir stringByAppendingPathComponent:cov]]) {
+                        [miss addObject:cov];
+                    }
+                    if (full.length > 0 && ![fm fileExistsAtPath:[dir stringByAppendingPathComponent:full]]) {
+                        [miss addObject:full];
+                    }
+                    d[@"_missing"] = @(miss.count > 0);
+                    d[@"_missingFiles"] = miss;
+                    [enriched addObject:d];
+                }
+                NSData *ser = [NSJSONSerialization dataWithJSONObject:enriched options:0 error:nil];
+                if (ser) outData = ser;
+            }
+        }
+        NSString *b64 = outData ? [outData base64EncodedStringWithOptions:0] : @"W10=";
+        NSString *dirB64 = [[dir dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
+        NSString *js = [NSString stringWithFormat:@"if(window.onIndexLoaded)onIndexLoaded('%@','%@');", b64, dirB64];
+        if (gWizWebView) [gWizWebView evaluateJavaScript:js completionHandler:nil];
+    } else if ([body hasPrefix:@"revealFile:"]) {
+        NSString *payload = [body substringFromIndex:[@"revealFile:" length]];
+        NSRange nl = [payload rangeOfString:@"\n"];
+        if (nl.location != NSNotFound) {
+            NSString *dir = [[payload substringToIndex:nl.location] stringByExpandingTildeInPath];
+            NSString *fname = [payload substringFromIndex:nl.location + 1];
+            NSString *fullPath = [dir stringByAppendingPathComponent:fname];
+            if (fname.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:fullPath]) {
+                [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:fullPath]]];
+            } else if ([[NSFileManager defaultManager] fileExistsAtPath:dir]) {
+                [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:dir]];
+            }
+        }
+    } else if ([body hasPrefix:@"saveIndex:"]) {
+        NSString *payload = [body substringFromIndex:[@"saveIndex:" length]];
+        NSRange sep = [payload rangeOfString:@"\n"];
+        if (sep.location != NSNotFound) {
+            NSString *dir = [[payload substringToIndex:sep.location] stringByExpandingTildeInPath];
+            NSString *jsonStr = [payload substringFromIndex:sep.location + 1];
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *idxPath = [dir stringByAppendingPathComponent:@"index.json"];
+            [jsonStr writeToFile:idxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+    } else if ([body hasPrefix:@"exportZip:"]) {
+        NSString *payload = [body substringFromIndex:[@"exportZip:" length]];
+        NSRange nl1 = [payload rangeOfString:@"\n"];
+        if (nl1.location != NSNotFound) {
+            NSString *dir = [[payload substringToIndex:nl1.location] stringByExpandingTildeInPath];
+            NSString *rest = [payload substringFromIndex:nl1.location + 1];
+            NSRange nl2 = [rest rangeOfString:@"\n"];
+            if (nl2.location != NSNotFound) {
+                NSString *filesJson = [rest substringToIndex:nl2.location];
+                NSString *html = [rest substringFromIndex:nl2.location + 1];
+                NSData *fData = [filesJson dataUsingEncoding:NSUTF8StringEncoding];
+                NSArray *files = [NSJSONSerialization JSONObjectWithData:fData options:0 error:nil];
+                NSFileManager *fm = [NSFileManager defaultManager];
+                NSDateFormatter *df = [[NSDateFormatter alloc] init];
+                [df setDateFormat:@"yyyyMMdd-HHmmss"];
+                NSString *stamp = [df stringFromDate:[NSDate date]];
+                NSString *pkgName = [NSString stringWithFormat:@"ez2-client-report-%@", stamp];
+                NSString *stageParent = [NSTemporaryDirectory() stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+                NSString *stageDir = [stageParent stringByAppendingPathComponent:pkgName];
+                [fm createDirectoryAtPath:stageDir withIntermediateDirectories:YES attributes:nil error:nil];
+                [html writeToFile:[stageDir stringByAppendingPathComponent:@"index.html"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                if ([files isKindOfClass:[NSArray class]]) {
+                    for (id fn in files) {
+                        if (![fn isKindOfClass:[NSString class]] || [(NSString *)fn length] == 0) continue;
+                        NSString *src = [dir stringByAppendingPathComponent:fn];
+                        if ([fm fileExistsAtPath:src]) {
+                            [fm copyItemAtPath:src toPath:[stageDir stringByAppendingPathComponent:fn] error:nil];
+                        }
+                    }
+                }
+                [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *zipName = [pkgName stringByAppendingString:@".zip"];
+                NSString *zipPath = [dir stringByAppendingPathComponent:zipName];
+                [fm removeItemAtPath:zipPath error:nil];
+                NSTask *t = [[NSTask alloc] init];
+                [t setLaunchPath:@"/usr/bin/ditto"];
+                [t setArguments:@[@"-c", @"-k", @"--keepParent", stageDir, zipPath]];
+                @try { [t launch]; [t waitUntilExit]; } @catch (NSException *e) {}
+                [fm removeItemAtPath:stageParent error:nil];
+                if ([fm fileExistsAtPath:zipPath]) {
+                    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:zipPath]]];
+                    if (gWizWebView) {
+                        NSString *js = [NSString stringWithFormat:@"if(window.onZipExported)onZipExported('%@');", zipName];
+                        [gWizWebView evaluateJavaScript:js completionHandler:nil];
+                    }
+                }
+            }
+        }
+    } else if ([body hasPrefix:@"exportResults:"]) {
+        NSString *payload = [body substringFromIndex:[@"exportResults:" length]];
+        NSRange sep = [payload rangeOfString:@"\n"];
+        if (sep.location != NSNotFound) {
+            NSString *dir = [[payload substringToIndex:sep.location] stringByExpandingTildeInPath];
+            NSString *html = [payload substringFromIndex:sep.location + 1];
+            NSString *outPath = [dir stringByAppendingPathComponent:@"results.html"];
+            [html writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:outPath]];
+        }
+    } else if ([body hasPrefix:@"saveCsv:"]) {
+        NSString *payload = [body substringFromIndex:[@"saveCsv:" length]];
+        NSRange sep = [payload rangeOfString:@"\n"];
+        if (sep.location != NSNotFound) {
+            NSString *dir = [[payload substringToIndex:sep.location] stringByExpandingTildeInPath];
+            NSString *csv = [payload substringFromIndex:sep.location + 1];
+            NSString *outPath = [dir stringByAppendingPathComponent:@"seo-geo-results.csv"];
+            [csv writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:outPath]]];
+        }
+    } else if ([body isEqualToString:@"resize:dock-collapsed"]) {
+        if (gWizWin) {
+            NSRect f = gWizWin.frame;
+            CGFloat nw = 390.0, nh = 155.0;
+            NSRect nf = NSMakeRect(f.origin.x, f.origin.y + (f.size.height - nh), nw, nh);
+            [gWizWin setFrame:nf display:YES animate:YES];
+        }
+    } else if ([body isEqualToString:@"resize:dock-expanded"]) {
+        if (gWizWin) {
+            NSRect vf = NSScreen.mainScreen.visibleFrame;
+            NSRect f = gWizWin.frame;
+            CGFloat nw = 390.0, nh = MIN(800.0, vf.size.height - 30.0);
+            CGFloat ny = MAX(vf.origin.y + 10.0, f.origin.y + (f.size.height - nh));
+            NSRect nf = NSMakeRect(f.origin.x, ny, nw, nh);
+            [gWizWin setFrame:nf display:YES animate:YES];
+        }
+    } else if ([body isEqualToString:@"resize:collapsed"]) {
+        if (gWizWin) {
+            NSRect f = gWizWin.frame;
+            CGFloat nw = 520.0, nh = 175.0;
+            NSRect nf = NSMakeRect(f.origin.x + (f.size.width - nw) / 2.0, f.origin.y + (f.size.height - nh), nw, nh);
+            [gWizWin setFrame:nf display:YES animate:YES];
+        }
+    } else if ([body isEqualToString:@"resize:expanded"]) {
+        if (gWizWin) {
+            NSRect f = gWizWin.frame;
+            CGFloat nw = 780.0, nh = 740.0;
+            NSRect nf = NSMakeRect(f.origin.x + (f.size.width - nw) / 2.0, f.origin.y + (f.size.height - nh), nw, nh);
+            [gWizWin setFrame:nf display:YES animate:YES];
+        }
+    } else if ([body isEqualToString:@"resize:lb-max"]) {
+        if (gWizWin) {
+            if (!self.hasSavedPreMaxFrame) {
+                self.savedPreMaxFrame = gWizWin.frame;
+                self.hasSavedPreMaxFrame = YES;
+            }
+            NSRect vf = NSScreen.mainScreen.visibleFrame;
+            CGFloat nw = MIN(1240.0, vf.size.width - 60.0);
+            CGFloat nh = MIN(880.0, vf.size.height - 50.0);
+            if (gWizWin.frame.size.width < nw || gWizWin.frame.size.height < nh) {
+                NSRect nf = NSMakeRect(vf.origin.x + (vf.size.width - nw) / 2.0,
+                                       vf.origin.y + (vf.size.height - nh) / 2.0,
+                                       nw, nh);
+                [gWizWin setFrame:nf display:YES animate:YES];
+            }
+        }
+    } else if ([body isEqualToString:@"resize:lb-restore"]) {
+        if (gWizWin && self.hasSavedPreMaxFrame) {
+            [gWizWin setFrame:self.savedPreMaxFrame display:YES animate:YES];
+            self.hasSavedPreMaxFrame = NO;
+        }
+    } else if ([body hasPrefix:@"openUrl:"]) {
+        NSString *uStr = [[body substringFromIndex:[@"openUrl:" length]] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSURL *u = [NSURL URLWithString:uStr];
+        if (u && ([u.scheme isEqualToString:@"https"] || [u.scheme isEqualToString:@"http"])) {
+            [[NSWorkspace sharedWorkspace] openURL:u];
+        }
+    } else if ([body hasPrefix:@"openIncognitoSerp:"]) {
+        NSString *uStr = [[body substringFromIndex:[@"openIncognitoSerp:" length]] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSURL *u = [NSURL URLWithString:uStr];
+        if (u && [u.scheme isEqualToString:@"https"] && [u.host hasSuffix:@"google.com"]) {
+            NSString *chromeBin = @"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+            if ([[NSFileManager defaultManager] fileExistsAtPath:chromeBin]) {
+                NSTask *t = [[NSTask alloc] init];
+                [t setLaunchPath:@"/usr/bin/open"];
+                [t setArguments:@[@"-na", @"Google Chrome", @"--args", @"--incognito", uStr]];
+                @try { [t launch]; } @catch (NSException *e) {}
+            } else {
+                [[NSWorkspace sharedWorkspace] openURL:u];
+            }
+        }
+    } else if ([body hasPrefix:@"copyText:"]) {
+        NSString *txt = [body substringFromIndex:[@"copyText:" length]];
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:(txt ?: @"") forType:NSPasteboardTypeString];
+    } else if ([body isEqualToString:@"close"]) {
+        [NSApp terminate:nil];
+    }
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (sender == gWizWin) {
+        NSAlert *al = [[NSAlert alloc] init];
+        [al setAlertStyle:NSAlertStyleWarning];
+        [al setMessageText:@"確定要關閉「Ez2 無痕查看」嗎？"];
+        [al setInformativeText:@"點擊左上角紅色 ✕ 將會結束整個程式。\n\n若只是要關閉預覽大圖或影片彈窗，請點「取消」，並改按視窗右上角紅色的「關閉 ✕」按鈕。"];
+        [al addButtonWithTitle:@"取消（繼續使用）"];
+        [al addButtonWithTitle:@"確定結束程式"];
+        return ([al runModal] == NSAlertSecondButtonReturn);
+    }
+    return YES;
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    if (notification.object == gWizWin) {
+        [NSApp terminate:nil];
+    }
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    ez2_start_http_api();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.handledURL) {
+            BOOL authorized = AXIsProcessTrusted();
+            BOOL screenOk = CGPreflightScreenCaptureAccess();
+            BOOL chromeOk = [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
+            if (!chromeOk) {
+                NSAlert *al = [[NSAlert alloc] init];
+                [al setMessageText:@"缺少相依程式：Google Chrome"];
+                [al setInformativeText:@"「Ez2 無痕查看」需要 Google Chrome 才能開啟無痕搜尋與自動錄影。\n\n是否同意立即前往下載並安裝 Google Chrome？"];
+                [al addButtonWithTitle:@"同意安裝 Google Chrome"];
+                [al addButtonWithTitle:@"稍後再說"];
+                if ([al runModal] == NSAlertFirstButtonReturn) {
+                    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://www.google.com/chrome/"]];
+                }
+            }
+            BOOL ffOk = has_ffmpeg();
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            if (!ffOk && ![ud boolForKey:@"skipFfmpegPrompt"]) {
+                NSAlert *ffAl = [[NSAlert alloc] init];
+                [ffAl setMessageText:@"建議安裝影片壓縮元件：ffmpeg"];
+                [ffAl setInformativeText:@"原由：未偵測到 ffmpeg，自動錄影將保留未壓縮原片；安裝後可自動壓縮 MP4 以利報告嵌入與傳輸。\n\n實測數據對比（16 秒無痕錄影）：\n• 未壓縮原片：約 4.1 MB\n• 經 ffmpeg 壓縮：約 212 KB（體積縮小約 95%，節省近 19 倍空間，畫質依然清晰且支援網頁秒開）\n\n是否同意立即安裝？"];
+                [ffAl addButtonWithTitle:@"同意安裝 ffmpeg"];
+                [ffAl addButtonWithTitle:@"這次先不裝"];
+                [ffAl addButtonWithTitle:@"不再提醒（我不裝）"];
+                NSModalResponse r = [ffAl runModal];
+                if (r == NSAlertFirstButtonReturn) {
+                    run_install_ffmpeg();
+                } else if (r == NSAlertThirdButtonReturn) {
+                    [ud setBool:YES forKey:@"skipFfmpegPrompt"];
+                    [ud synchronize];
+                }
+            }
+            NSString *curVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"2.9.30";
+            NSString *lastVer = [ud stringForKey:@"lastSeenVersion"];
+            BOOL isNewer = (lastVer != nil) && ([curVer compare:lastVer options:NSNumericSearch] == NSOrderedDescending);
+            BOOL expand = (!authorized) || isNewer;
+            NSString *reason = !authorized
+                ? @"首次安裝：請完成 6 步驟確認"
+                : (isNewer ? [NSString stringWithFormat:@"已更新至 v%@（預設展開教學）", curVer]
+                           : [NSString stringWithFormat:@"同版本 v%@（預設收合）", curVer]);
+            [ud setObject:curVer forKey:@"lastSeenVersion"];
+            [ud synchronize];
+            [self showSetupWizardWindow:authorized screenOk:screenOk expand:expand reason:reason];
+        }
+    });
+}
+
+@end
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        AppDelegate *delegate = [[AppDelegate alloc] init];
+        [NSApp setDelegate:delegate];
+        [NSApp run];
+    }
+    return 0;
+}

@@ -1,0 +1,1838 @@
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::raw::c_char;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static REC_CANCEL: AtomicBool = AtomicBool::new(false);
+static REC_RUNNING: AtomicBool = AtomicBool::new(false);
+static RNG_STATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn jitter_ms(min_ms: u64, max_ms: u64) -> u64 {
+    if max_ms <= min_ms {
+        return min_ms;
+    }
+    let mut s = RNG_STATE.load(Ordering::Relaxed);
+    if s == 0 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        s = nanos ^ ((std::process::id() as u64) << 17) ^ 0xa076_1d64_78bd_642f;
+    }
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    RNG_STATE.store(s, Ordering::Relaxed);
+    min_ms + (s % (max_ms - min_ms + 1))
+}
+
+fn detect_captcha_kind(cdp: &mut CdpWs) -> Option<String> {
+    let cap_js = "(()=>{if(document.querySelector('iframe[src*=\"recaptcha/api2/bframe\"],iframe[src*=\"recaptcha/enterprise/bframe\"]'))return 'recaptcha_img';if(document.querySelector('iframe[src*=\"recaptcha\"]'))return 'recaptcha_v2';if(location.pathname.startsWith('/sorry')||document.querySelector('form#captcha-form')||/unusual traffic|異常流量|not a robot/i.test((document.body?.innerText||'').slice(0,1200)))return 'google_sorry';return 'OK';})()";
+    let resp = cdp.eval_js(cap_js)?;
+    match json_extract_value_str(&resp).as_deref() {
+        Some("OK") | None => None,
+        Some(k) => Some(k.to_string()),
+    }
+}
+static REC_LOGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static API_STARTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" {
+    fn ez2_show_incognito_red_box(seconds: i32);
+    fn ez2_show_target_red_box(x: i32, y: i32, w: i32, h: i32, label: *const c_char, seconds: i32);
+    fn ez2_rec_status(msg: *const c_char);
+    fn ez2_get_chrome_bounds(x: *mut i32, y: *mut i32, w: *mut i32, h: *mut i32) -> i32;
+    fn ez2_get_perm_flags(ax: *mut i32, sc: *mut i32, ch: *mut i32, ff: *mut i32);
+}
+
+fn log_rec(msg: &str) {
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/ez2-incognito-rec.log")
+    {
+        let _ = writeln!(f, "{}", msg);
+    }
+    let m = REC_LOGS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut v) = m.lock() {
+        v.push(msg.to_string());
+        if v.len() > 120 {
+            let drain_n = v.len() - 120;
+            v.drain(0..drain_n);
+        }
+    }
+}
+
+fn send_status(msg: &str) {
+    log_rec(msg);
+    if let Ok(c) = CString::new(msg) {
+        unsafe { ez2_rec_status(c.as_ptr()) };
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let mut parts = pair.splitn(2, '=');
+        let k = percent_decode(parts.next().unwrap_or(""));
+        let v = percent_decode(parts.next().unwrap_or(""));
+        map.insert(k, v);
+    }
+    map
+}
+
+struct Params {
+    q: String,
+    p: u32,
+    gl: String,
+    hl: String,
+    rec: bool,
+    _delay_ms: u64,
+}
+
+fn validate_url(raw: &str) -> Result<Params, &'static str> {
+    let trimmed = raw.trim();
+    let lower_prefix = trimmed.get(..15).map(|s| s.to_ascii_lowercase());
+    if lower_prefix.as_deref() != Some("ez2incognito://") {
+        return Err("bad scheme");
+    }
+    let rest = &trimmed[15..];
+    let query = rest.splitn(2, '?').nth(1).unwrap_or("");
+    let params = parse_query(query);
+
+    let q = params.get("q").cloned().unwrap_or_default();
+    let q_chars = q.chars().count();
+    if q_chars == 0 || q_chars > 100 {
+        return Err("invalid q");
+    }
+
+    let p_str = params.get("p").map(String::as_str).unwrap_or("1");
+    let p: u32 = p_str.parse().map_err(|_| "invalid p")?;
+    if !(1..=10).contains(&p) {
+        return Err("p out of range");
+    }
+
+    let raw_gl = params.get("gl").cloned().unwrap_or_else(|| "tw".to_string()).to_lowercase();
+    let gl = if raw_gl == "uk" { "gb".to_string() } else { raw_gl };
+    if gl.len() != 2 || !gl.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Err("invalid gl");
+    }
+
+    let hl = params.get("hl").cloned().unwrap_or_else(|| "zh-TW".to_string());
+    if !matches!(hl.as_str(), "zh-TW" | "en" | "ja" | "de") {
+        return Err("invalid hl");
+    }
+
+    let rec = params.get("rec").map(String::as_str).unwrap_or("1") != "0";
+    let delay_secs: u64 = params
+        .get("delay")
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|s| (s.clamp(0.0, 10.0) * 1000.0) as u64)
+        .unwrap_or(1400);
+
+    Ok(Params {
+        q,
+        p,
+        gl,
+        hl,
+        rec,
+        _delay_ms: delay_secs,
+    })
+}
+
+fn copy_to_clipboard(text: &str) -> bool {
+    if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        return child.wait().map(|s| s.success()).unwrap_or(false);
+    }
+    false
+}
+
+fn show_dialog(msg: &str) {
+    let script = format!(
+        "display dialog \"{}\" buttons {{\"好\"}} default button 1 with title \"Ez2 無痕查看\"",
+        msg.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let _ = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .status();
+}
+
+fn show_settings_dialog(msg: &str, pref_url: &str) {
+    let script = format!(
+        "set r to button returned of (display dialog \"{}\" buttons {{\"關閉\", \"前往系統設定\"}} default button 2 with title \"Ez2 無痕查看\")\nreturn r",
+        msg.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    if let Ok(out) = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+    {
+        let btn = String::from_utf8_lossy(&out.stdout);
+        if btn.trim() == "前往系統設定" {
+            let _ = Command::new("/usr/bin/open").arg(pref_url).status();
+        }
+    }
+}
+
+fn run_paste_and_enter() -> Result<(), String> {
+    let paste_and_enter = r#"
+tell application "Google Chrome" to activate
+tell application "System Events"
+    keystroke "v" using command down
+    delay 0.7
+    key code 36
+end tell
+"#;
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-e", paste_and_enter])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+fn handle_url_inner(raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.to_ascii_lowercase().starts_with("ez2incognito://open-settings") {
+        let _ = Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .status();
+        return;
+    }
+
+    let cfg = match validate_url(raw) {
+        Ok(c) => c,
+        Err(e) => {
+            show_dialog(&format!("無法開啟連結（{}）", e));
+            return;
+        }
+    };
+
+    if !cfg.rec {
+        let start = (cfg.p - 1) * 10;
+        let url = format!(
+            "https://www.google.com/search?q={}&gl={}&hl={}&pws=0&start={}#:~:text=hisstw.com",
+            percent_encode(&cfg.q),
+            cfg.gl,
+            cfg.hl,
+            start
+        );
+        let _ = Command::new("/usr/bin/open")
+            .args(["-na", "Google Chrome", "--args", "--incognito", &url])
+            .status();
+        return;
+    }
+
+    let home_url = format!(
+        "https://www.google.com/?gl={}&hl={}&pws=0",
+        cfg.gl, cfg.hl
+    );
+    let _ = Command::new("/usr/bin/open")
+        .args(["-na", "Google Chrome", "--args", "--incognito", &home_url])
+        .status();
+
+    let _ = copy_to_clipboard(&cfg.q);
+    thread::sleep(Duration::from_millis(500));
+    unsafe { ez2_show_incognito_red_box(5) };
+
+    thread::sleep(Duration::from_millis(1100));
+
+    if let Err(err) = run_paste_and_enter() {
+        if err.contains("1743") || err.contains("Apple events") {
+            show_settings_dialog(
+                "需要「自動化」權限才能控制按鍵。\n\n請點「前往系統設定」，在列表中允許「Ez2 無痕查看」控制 System Events。",
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+            );
+        } else if err.contains("not allowed assistive access") || err.contains("1002") || err.contains("keystrokes") {
+            show_settings_dialog(
+                "需要「輔助使用」權限才能自動貼上關鍵字並按 Enter。\n\n請點「前往系統設定」，開啟「Ez2 無痕查看」的權限（若不在列表中可點左下角 + 從「應用程式」加入）。",
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            );
+        } else {
+            show_dialog(&format!("自動輸入失敗：{}", err));
+        }
+    }
+}
+
+// --- Minimal HTTP + RFC6455 WebSocket CDP client (zero external crates) ---
+
+fn http_get_local(port: u16, path: &str) -> Option<String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        path, port
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                let s = String::from_utf8_lossy(&raw);
+                if let Some(sep) = s.find("\r\n\r\n") {
+                    if s[sep + 4..].contains(']') {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    text.split("\r\n\r\n").nth(1).map(|s| s.to_string())
+}
+
+fn extract_ws_path(json_str: &str) -> Option<String> {
+    // Look for "type": "page" and its "webSocketDebuggerUrl": "ws://127.0.0.1:19222/devtools/page/..."
+    for chunk in json_str.split('{') {
+        if chunk.contains("\"page\"") {
+            if let Some(pos) = chunk.find("\"webSocketDebuggerUrl\"") {
+                let rest = &chunk[pos..];
+                if let Some(q1) = rest.find("ws://") {
+                    let after = &rest[q1..];
+                    if let Some(q2) = after.find('"') {
+                        let ws_url = &after[..q2];
+                        if let Some(slash) = ws_url[5..].find('/') {
+                            return Some(ws_url[5 + slash..].to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+struct CdpWs {
+    stream: TcpStream,
+    next_id: u32,
+}
+
+impl CdpWs {
+    fn connect(port: u16, ws_path: &str) -> Option<Self> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            ws_path, port
+        );
+        stream.write_all(req.as_bytes()).ok()?;
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while stream.read_exact(&mut b).is_ok() {
+            hdr.push(b[0]);
+            if hdr.ends_with(b"\r\n\r\n") {
+                break;
+            }
+            if hdr.len() > 8192 {
+                return None;
+            }
+        }
+        let hs = String::from_utf8_lossy(&hdr);
+        if !hs.contains("101") {
+            return None;
+        }
+        Some(Self { stream, next_id: 1 })
+    }
+
+    fn send_text(&mut self, txt: &str) -> bool {
+        let payload = txt.as_bytes();
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x81); // FIN + text
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else if payload.len() < 65536 {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &byte) in payload.iter().enumerate() {
+            frame.push(byte ^ mask[i % 4]);
+        }
+        self.stream.write_all(&frame).is_ok()
+    }
+
+    fn recv_text(&mut self) -> Option<String> {
+        let mut full = Vec::new();
+        let mut in_text = false;
+        loop {
+            let mut h = [0u8; 2];
+            self.stream.read_exact(&mut h).ok()?;
+            let fin = (h[0] & 0x80) != 0;
+            let opcode = h[0] & 0x0f;
+            let masked = (h[1] & 0x80) != 0;
+            let mut len = (h[1] & 0x7f) as u64;
+            if len == 126 {
+                let mut b = [0u8; 2];
+                self.stream.read_exact(&mut b).ok()?;
+                len = u16::from_be_bytes(b) as u64;
+            } else if len == 127 {
+                let mut b = [0u8; 8];
+                self.stream.read_exact(&mut b).ok()?;
+                len = u64::from_be_bytes(b);
+            }
+            let mut mask_key = [0u8; 4];
+            if masked {
+                self.stream.read_exact(&mut mask_key).ok()?;
+            }
+            let mut data = vec![0u8; len as usize];
+            self.stream.read_exact(&mut data).ok()?;
+            if masked {
+                for i in 0..data.len() {
+                    data[i] ^= mask_key[i % 4];
+                }
+            }
+            if opcode == 0x8 {
+                return None;
+            }
+            if opcode == 0x9 || opcode == 0xA {
+                continue;
+            }
+            if opcode == 0x1 {
+                full.clear();
+                full.extend_from_slice(&data);
+                in_text = true;
+            } else if opcode == 0x0 && in_text {
+                full.extend_from_slice(&data);
+            }
+            if fin && in_text {
+                return Some(String::from_utf8_lossy(&full).into_owned());
+            }
+        }
+    }
+
+    fn capture_webp(&mut self, full_page: bool) -> Option<Vec<u8>> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let cmd = format!(
+            "{{\"id\":{},\"method\":\"Page.captureScreenshot\",\"params\":{{\"format\":\"webp\",\"quality\":82,\"captureBeyondViewport\":{}}}}}",
+            id,
+            if full_page { "true" } else { "false" }
+        );
+        if !self.send_text(&cmd) {
+            return None;
+        }
+        let id_pat = format!("\"id\":{},", id);
+        let id_pat2 = format!("\"id\":{}}}", id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(msg) = self.recv_text() {
+                if msg.contains(&id_pat) || msg.contains(&id_pat2) {
+                    let key = "\"data\":\"";
+                    if let Some(pos) = msg.find(key) {
+                        let rest = &msg[pos + key.len()..];
+                        if let Some(end) = rest.find('"') {
+                            return Some(base64_decode(&rest[..end]));
+                        }
+                    }
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn eval_js(&mut self, expr: &str) -> Option<String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let escaped = expr
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "");
+        let cmd = format!(
+            "{{\"id\":{},\"method\":\"Runtime.evaluate\",\"params\":{{\"expression\":\"{}\",\"returnByValue\":true}}}}",
+            id, escaped
+        );
+        if !self.send_text(&cmd) {
+            return None;
+        }
+        let id_pat = format!("\"id\":{},", id);
+        let id_pat2 = format!("\"id\":{}}}", id);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if let Some(msg) = self.recv_text() {
+                if msg.contains(&id_pat) || msg.contains(&id_pat2) {
+                    return Some(msg);
+                }
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+fn json_extract_value_str(cdp_resp: &str) -> Option<String> {
+    let key = "\"value\":\"";
+    let pos = cdp_resp.find(key)? + key.len();
+    let rest = &cdp_resp[pos..];
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(nc) = chars.next() {
+                match nc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    _ => out.push(nc),
+                }
+            }
+        } else if c == '"' {
+            return Some(out);
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        } else if c.is_whitespace() || c == '-' || c == '_' {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "search".to_string()
+    } else {
+        trimmed.chars().take(36).collect()
+    }
+}
+
+fn stop_screencapture(child: &mut Child) {
+    let pid = child.id().to_string();
+    let _ = Command::new("/bin/kill").args(["-INT", &pid]).status();
+    let _ = child.wait();
+}
+
+fn base64_decode(s: &str) -> Vec<u8> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in s.bytes() {
+        if b == b'=' {
+            break;
+        }
+        if let Some(v) = val(b) {
+            buf = (buf << 6) | v;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xff) as u8);
+            }
+        }
+    }
+    out
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn build_uule(city_code: &str) -> Option<String> {
+    let trimmed = city_code.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let canonical = match lower.as_str() {
+        "sydney" => "Sydney,New South Wales,Australia",
+        "melbourne" => "Melbourne,Victoria,Australia",
+        "brisbane" => "Brisbane,Queensland,Australia",
+        "perth" => "Perth,Western Australia,Australia",
+        "adelaide" => "Adelaide,South Australia,Australia",
+        "goldcoast" | "gold coast" => "Gold Coast,Queensland,Australia",
+        "canberra" => "Canberra,Australian Capital Territory,Australia",
+        "la" | "los angeles" => "Los Angeles,California,United States",
+        "ny" | "new york" => "New York,New York,United States",
+        "sf" | "san francisco" => "San Francisco,California,United States",
+        "chicago" => "Chicago,Illinois,United States",
+        "houston" => "Houston,Texas,United States",
+        "seattle" => "Seattle,Washington,United States",
+        "miami" => "Miami,Florida,United States",
+        "london" => "London,England,United Kingdom",
+        "manchester" => "Manchester,England,United Kingdom",
+        "birmingham" => "Birmingham,England,United Kingdom",
+        "edinburgh" => "Edinburgh,Scotland,United Kingdom",
+        "berlin" => "Berlin,Germany",
+        "munich" => "Munich,Bavaria,Germany",
+        "hamburg" => "Hamburg,Germany",
+        "frankfurt" => "Frankfurt,Hesse,Germany",
+        "cologne" => "Cologne,North Rhine-Westphalia,Germany",
+        "taipei" => "Taipei,Taiwan",
+        "newtaipei" | "new taipei" => "New Taipei,Taiwan",
+        "taichung" => "Taichung,Taiwan",
+        "tainan" => "Tainan,Taiwan",
+        "kaohsiung" => "Kaohsiung,Taiwan",
+        "hsinchu" => "Hsinchu,Taiwan",
+        "toronto" => "Toronto,Ontario,Canada",
+        "vancouver" => "Vancouver,British Columbia,Canada",
+        "montreal" => "Montreal,Quebec,Canada",
+        "calgary" => "Calgary,Alberta,Canada",
+        "singapore" => "Singapore",
+        "auckland" => "Auckland,New Zealand",
+        "wellington" => "Wellington,New Zealand",
+        "christchurch" => "Christchurch,New Zealand",
+        "tokyo" => "Tokyo,Japan",
+        "osaka" => "Osaka,Japan",
+        "yokohama" => "Yokohama,Kanagawa,Japan",
+        "nagoya" => "Nagoya,Aichi,Japan",
+        "fukuoka" => "Fukuoka,Japan",
+        "kl" | "kuala lumpur" => "Kuala Lumpur,Federal Territory of Kuala Lumpur,Malaysia",
+        "penang" => "George Town,Penang,Malaysia",
+        "johor" | "johor bahru" => "Johor Bahru,Johor,Malaysia",
+        _ => trimmed,
+    };
+    const LEN_MAP: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut end = canonical.len().min(LEN_MAP.len() - 1);
+    while end > 0 && !canonical.is_char_boundary(end) {
+        end -= 1;
+    }
+    let b = &canonical.as_bytes()[..end];
+    if b.is_empty() {
+        return None;
+    }
+    let ch = LEN_MAP[b.len()] as char;
+    Some(format!("w+CAIQICI{}{}", ch, base64_encode(b)))
+}
+
+fn now_parts() -> (String, String, String, String) {
+    if let Ok(out) = Command::new("/bin/date")
+        .arg("+%Y%m%d-%H%M%S|%Y-%m-%d|%H:%M:%S|%Y-%m-%d %H:%M:%S")
+        .output()
+    {
+        if let Ok(s) = String::from_utf8(out.stdout) {
+            let parts: Vec<&str> = s.trim().split('|').collect();
+            if parts.len() == 4 {
+                return (
+                    parts[0].to_string(),
+                    parts[1].to_string(),
+                    parts[2].to_string(),
+                    parts[3].to_string(),
+                );
+            }
+        }
+    }
+    ("00000000-000000".into(), "2026-01-01".into(), "00:00:00".into(), "2026-01-01 00:00:00".into())
+}
+
+fn is_already_recorded(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, skip_mode: &str, today: &str) -> bool {
+    if skip_mode == "none" {
+        return false;
+    }
+    let idx_path = out_dir.join("index.json");
+    let Ok(txt) = fs::read_to_string(&idx_path) else {
+        return false;
+    };
+    let q_pat = format!("\"q\":\"{}\"", json_escape(q));
+    let gl_pat = format!("\"gl\":\"{}\"", gl);
+    let dom_pat = format!("\"domain\":\"{}\"", json_escape(domain));
+    let date_pat = format!("\"date\":\"{}\"", today);
+    for line in txt.lines() {
+        if line.contains(&q_pat) && line.contains(&gl_pat) {
+            if line.contains("\"status\":\"pending\"") || line.contains("\"status\":\"error\"") {
+                continue;
+            }
+            if line.contains("\"domain\":\"") && !line.contains(&dom_pat) {
+                continue;
+            }
+            if skip_mode == "today" && !line.contains(&date_pat) {
+                continue;
+            }
+            if let Some(fp) = line.find("\"f\":\"") {
+                let rest = &line[fp + 5..];
+                if let Some(fe) = rest.find('"') {
+                    let f_val = &rest[..fe];
+                    if !f_val.is_empty() && out_dir.join(format!("{}.mp4", f_val)).exists() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn upsert_task_json(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, entry_json: &str) {
+    let idx_path = out_dir.join("index.json");
+    let existing = fs::read_to_string(&idx_path).unwrap_or_else(|_| "[]".to_string());
+    let q_pat = format!("\"q\":\"{}\"", json_escape(q));
+    let gl_pat = format!("\"gl\":\"{}\"", gl);
+    let dom_pat = format!("\"domain\":\"{}\"", json_escape(domain));
+    let mut entries: Vec<String> = Vec::new();
+    for line in existing.lines() {
+        let t = line.trim().trim_end_matches(',');
+        if t.starts_with('{') && t.ends_with('}') {
+            let is_same = t.contains(&q_pat) && t.contains(&gl_pat) && (!t.contains("\"domain\":\"") || t.contains(&dom_pat));
+            if is_same && (t.contains("\"status\":\"pending\"") || t.contains("\"status\":\"error\"")) {
+                continue;
+            }
+            entries.push(t.to_string());
+        }
+    }
+    entries.push(entry_json.to_string());
+    let new_content = format!("[\n  {}\n]\n", entries.join(",\n  "));
+    let _ = fs::write(&idx_path, new_content);
+}
+
+#[derive(Default)]
+struct GeoInfo {
+    has_aio: bool,
+    aio_cited: bool,
+    aio_cite_rank: u32,
+    featured_snippet: bool,
+    paa_cited: bool,
+    geo_url: String,
+}
+
+fn extract_json_field_str(val: &str, key: &str) -> String {
+    let pat = format!("\"{}\":\"", key);
+    let Some(pos) = val.find(&pat) else {
+        return String::new();
+    };
+    let rest = &val[pos + pat.len()..];
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(nc) = chars.next() {
+                match nc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push(' '),
+                    'r' | 't' => {}
+                    'u' => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    _ => out.push(nc),
+                }
+            }
+        } else if c == '"' {
+            break;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_geo_json(val: &str) -> GeoInfo {
+    let has_b = |k: &str| val.contains(&format!("\"{}\":true", k));
+    let get_u = |k: &str| -> u32 {
+        let pat = format!("\"{}\":", k);
+        val.find(&pat)
+            .and_then(|i| {
+                let sub = &val[i + pat.len()..];
+                let end = sub.find(|c: char| !c.is_ascii_digit()).unwrap_or(sub.len());
+                sub[..end].parse().ok()
+            })
+            .unwrap_or(0)
+    };
+    GeoInfo {
+        has_aio: has_b("has_aio"),
+        aio_cited: has_b("aio_cited"),
+        aio_cite_rank: get_u("aio_cite_rank"),
+        featured_snippet: has_b("featured_snippet"),
+        paa_cited: has_b("paa_cited"),
+        geo_url: extract_json_field_str(val, "geo_url"),
+    }
+}
+
+fn record_one_keyword(
+    q: &str,
+    company: &str,
+    domain: &str,
+    gl: &str,
+    hl: &str,
+    city: &str,
+    uule: Option<&str>,
+    proxy: &str,
+    max_pages: u32,
+    only_found: bool,
+    out_dir: &PathBuf,
+    idx_label: &str,
+) -> Result<(), String> {
+    let port: u16 = TcpListener::bind(("127.0.0.1", 0))
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or(19229);
+    let prof_dir = format!("/tmp/ez2-rec-prof-{}", port);
+    let _ = fs::remove_dir_all(&prof_dir);
+    let mut home_url = format!("https://www.google.com/?gl={}&hl={}&pws=0", gl, hl);
+    if let Some(u) = uule {
+        home_url.push_str("&uule=");
+        home_url.push_str(&percent_encode(u));
+    }
+
+    send_status(&format!("{} 開啟乾淨無痕 Chrome（{}）…", idx_label, gl.to_uppercase()));
+    let mut chrome_args = vec![
+        "--incognito".to_string(),
+        format!("--user-data-dir={}", prof_dir),
+        format!("--remote-debugging-port={}", port),
+        "--remote-allow-origins=*".to_string(),
+        "--window-position=60,60".to_string(),
+        "--window-size=1280,820".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+    ];
+    if !proxy.is_empty() {
+        chrome_args.push(format!("--proxy-server={}", proxy));
+    }
+    chrome_args.push(home_url.clone());
+    let mut chrome = Command::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        .args(&chrome_args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("無法啟動 Chrome ({})", e))?;
+
+    let mut ws_path = None;
+    for _ in 0..30 {
+        if let Some(j) = http_get_local(port, "/json/list") {
+            if let Some(wp) = extract_ws_path(&j) {
+                ws_path = Some(wp);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    let mut cdp = match ws_path.and_then(|p| CdpWs::connect(port, &p)) {
+        Some(c) => c,
+        None => {
+            let _ = chrome.kill();
+            let _ = chrome.wait();
+            return Err("無法連線 Chrome DevTools (19222)".to_string());
+        }
+    };
+
+    // Wait for Google homepage (or consent.google.com) to finish loading before interacting
+    for _ in 0..20 {
+        if let Some(r) = cdp.eval_js("(document.readyState==='complete' && (!!document.querySelector('textarea[name=q],input[name=q],#L2AGLb,#W0wltc,form[action*=\"consent\"]') || location.hostname.includes('consent.google')))?'READY':'WAIT'") {
+            if json_extract_value_str(&r).as_deref() == Some("READY") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    // Dismiss Google Cookie consent popup/interstitial if shown (common in DE/GB)
+    let consent_js = "(()=>{const b=document.querySelector('#L2AGLb,#W0wltc,form[action*=\"consent\"] button[type=\"submit\"],form[action*=\"consent\"] input[type=\"submit\"]');if(b){b.click();return 'CLICKED';}const btns=[...document.querySelectorAll('button,input[type=\"submit\"]')];for(const x of btns){const t=((x.innerText||x.value)||'').trim();if(/^(Accept all|Reject all|I agree|Agree to all|Alle akzeptieren|Alle ablehnen|すべて同意|同意する|すべて拒否|全部接受|全部拒絕)$/i.test(t)){x.click();return 'CLICKED';}}return 'NONE';})()";
+    if let Some(r) = cdp.eval_js(consent_js) {
+        if json_extract_value_str(&r).as_deref() == Some("CLICKED") {
+            for _ in 0..16 {
+                if let Some(rr) = cdp.eval_js("(!location.hostname.includes('consent.google') && document.readyState==='complete' && !!document.querySelector('textarea[name=q],input[name=q]'))?'BACK':'WAIT'") {
+                    if json_extract_value_str(&rr).as_deref() == Some("BACK") {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+
+    let tmp_mp4 = out_dir.join(format!("{}-{}-tmp.mp4", slugify(q), gl));
+    let (mut rx, mut ry, mut rw, mut rh) = (60i32, 60i32, 1280i32, 820i32);
+    unsafe {
+        let _ = ez2_get_chrome_bounds(&mut rx, &mut ry, &mut rw, &mut rh);
+    }
+    let region = format!("{},{},{},{}", rx, ry, rw, rh);
+    thread::sleep(Duration::from_millis(jitter_ms(700, 1700)));
+    send_status(&format!("{} 開始動態視窗錄影（{}）…", idx_label, region));
+    let mut sc = Command::new("/usr/sbin/screencapture")
+        .args([
+            "-v",
+            "-R",
+            &region,
+            tmp_mp4.to_str().unwrap_or("/tmp/ez2-rec.mp4"),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            let _ = chrome.kill();
+            let _ = chrome.wait();
+            format!("無法啟動 screencapture ({})", e)
+        })?;
+
+    thread::sleep(Duration::from_millis(600));
+    unsafe { ez2_show_incognito_red_box(4) };
+    thread::sleep(Duration::from_millis(1000));
+
+    send_status(&format!("{} 輸入「{}」並搜尋…", idx_label, q));
+    let q_js = q.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', " ");
+    let mut typed = false;
+    for _ in 0..10 {
+        let type_js = format!(
+            "(()=>{{const el=document.querySelector('textarea[name=q],input[name=q]');if(!el)return 'NO_INPUT';el.focus();el.value='{}';el.dispatchEvent(new Event('input',{{bubbles:true}}));return 'TYPED';}})()",
+            q_js
+        );
+        if let Some(r) = cdp.eval_js(&type_js) {
+            if json_extract_value_str(&r).as_deref() == Some("TYPED") {
+                typed = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+    if !typed {
+        send_status(&format!("{} ⚠️ 未偵測到搜尋框，改直接導向搜尋頁…", idx_label));
+    }
+    thread::sleep(Duration::from_millis(750));
+    let uule_pair = if let Some(u) = uule {
+        format!(",['uule','{}']", u.replace('\'', ""))
+    } else {
+        String::new()
+    };
+    let uule_q = if let Some(u) = uule {
+        format!("&uule={}", percent_encode(u))
+    } else {
+        String::new()
+    };
+    let submit_js = format!(
+        "(()=>{{const el=document.querySelector('textarea[name=q],input[name=q]');if(el){{const f=el.closest('form');if(f){{for(const[k,v]of[['gl','{}'],['hl','{}'],['pws','0']{}]){{let i=f.querySelector('input[name=\"'+k+'\"]');if(!i){{i=document.createElement('input');i.type='hidden';i.name=k;f.appendChild(i);}}i.value=v;}}if(f.requestSubmit)f.requestSubmit();else f.submit();return 'SUBMITTED';}}}}window.location.href='https://www.google.com/search?q={}&gl={}&hl={}&pws=0{}';return 'NAV';}})()",
+        gl,
+        hl,
+        uule_pair,
+        percent_encode(q),
+        gl,
+        hl,
+        uule_q
+    );
+    let sr = cdp.eval_js(&submit_js);
+    if sr.is_none() {
+        send_status(&format!("{} ⚠️ CDP 送出無回應", idx_label));
+    }
+    for _ in 0..28 {
+        if let Some(r) = cdp.eval_js("location.hostname.includes('consent.google')?'CONSENT':(((document.readyState==='complete' && document.querySelectorAll('#rso h3,#search h3,#captcha-form').length>0) || location.pathname.startsWith('/sorry'))?'SERP_OK':'WAIT')") {
+            let v = json_extract_value_str(&r);
+            if v.as_deref() == Some("CONSENT") {
+                let _ = cdp.eval_js(consent_js);
+            } else if v.as_deref() == Some("SERP_OK") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    let dom_escaped = domain.replace('\'', "").to_lowercase();
+    let mut found_page: Option<u32> = None;
+    let mut found_rank: Option<u32> = None;
+    let mut found_url = String::new();
+    let mut found_title = String::new();
+    let mut geo = GeoInfo::default();
+    let mut cover_webp_bytes: Option<Vec<u8>> = None;
+    let mut full_webp_bytes: Option<Vec<u8>> = None;
+
+    for page in 1..=max_pages {
+        if REC_CANCEL.load(Ordering::Relaxed) {
+            stop_screencapture(&mut sc);
+            let _ = chrome.kill();
+            let _ = chrome.wait();
+            let _ = fs::remove_dir_all(&prof_dir);
+            return Err("使用者手動停止".to_string());
+        }
+        send_status(&format!("{} 掃描第 {} 頁…", idx_label, page));
+        let _ = cdp.eval_js("window.scrollBy(0, Math.floor(80 + Math.random()*160));");
+        thread::sleep(Duration::from_millis(jitter_ms(450, 1100)));
+
+        if let Some(cap_kind) = detect_captcha_kind(&mut cdp) {
+            let cap_file = format!("{}-{}-{}-captcha.webp", slugify(q), gl, now_parts().0);
+            if let Some(bytes) = cdp.capture_webp(false) {
+                let _ = fs::write(out_dir.join(&cap_file), bytes);
+            }
+            stop_screencapture(&mut sc);
+            let _ = fs::remove_file(&tmp_mp4);
+            let _ = chrome.kill();
+            let _ = chrome.wait();
+            let _ = fs::remove_dir_all(&prof_dir);
+            return Err(format!("CAPTCHA:{}|{}", cap_kind, cap_file));
+        }
+
+        if page == 1 {
+            let geo_js = format!(
+                "(()=>{{const dom='{}';const rso=document.querySelector('#rso');let hasAio=false,aioCited=false,aioRank=0,fsCited=false,paaCited=false,geoUrl='';const markGeo=(el,txt)=>{{if(!el||el.dataset.ez2Geo)return;el.dataset.ez2Geo='1';el.style.outline='5px solid #7c3aed';el.style.outlineOffset='5px';el.style.boxShadow='0 0 0 9px rgba(6,182,212,0.32)';el.style.borderRadius='10px';const b=document.createElement('div');b.textContent=txt;b.style.cssText='display:inline-block;margin-bottom:6px;padding:3px 10px;border-radius:6px;background:linear-gradient(90deg,#7c3aed,#0891b2);color:#fff;font:700 12.5px/1.4 system-ui,sans-serif';el.prepend(b);}};const aioEl=document.querySelector('.M8OgIe,[data-attrid=\"wa:/description\"],div[data-mcpr],.YzCcne');if(aioEl){{hasAio=true;}}const preLinks=[...document.querySelectorAll('a[href]')].filter(a=>!a.closest('[data-text-ad]')&&(!rso||(a.compareDocumentPosition(rso)&Node.DOCUMENT_POSITION_FOLLOWING)));if(preLinks.length>0){{const txtTop=(document.querySelector('#rcnt')?.innerText||'').slice(0,1200);if(/AI Overview|AI 摘要/i.test(txtTop))hasAio=true;let idx=0;for(const a of preLinks){{if((a.href||'').startsWith('http'))idx++;const hit=(a.href||'').toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom);if(hit){{aioCited=true;if(!aioRank)aioRank=idx||1;if(!geoUrl&&(a.href||'').startsWith('http'))geoUrl=a.href;markGeo(a.closest('div[data-hveid],.M8OgIe,div[data-mcpr],.YzCcne')||a,'🤖 GEO AI 摘要第 '+aioRank+' 引用');break;}}}}}}const fsEl=document.querySelector('.xpdopen,[data-attrid=\"wa:/description\"],block-component');if(fsEl){{const hitA=[...fsEl.querySelectorAll('a[href]')].find(a=>(a.href||'').toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom));if(hitA){{fsCited=true;if(!geoUrl&&(hitA.href||'').startsWith('http'))geoUrl=hitA.href;markGeo(fsEl,'💡 GEO 精選摘要 (第0位)');}}}}const paas=[...document.querySelectorAll('.related-question-pair')];for(const p of paas){{const hitA=[...p.querySelectorAll('a[href]')].find(a=>(a.href||'').toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom));if(hitA){{paaCited=true;if(!geoUrl&&(hitA.href||'').startsWith('http'))geoUrl=hitA.href;markGeo(p,'❓ GEO PAA 相關問題引用');break;}}}}return JSON.stringify({{has_aio:hasAio,aio_cited:aioCited,aio_cite_rank:aioRank,featured_snippet:fsCited,paa_cited:paaCited,geo_url:geoUrl}});}})()",
+                dom_escaped
+            );
+            if let Some(r) = cdp.eval_js(&geo_js) {
+                if let Some(val) = json_extract_value_str(&r) {
+                    geo = parse_geo_json(&val);
+                    log_rec(&format!("  page 1 geo_js: {}", val));
+                    if geo.aio_cited || geo.featured_snippet || geo.paa_cited {
+                        thread::sleep(Duration::from_millis(350));
+                        cover_webp_bytes = cdp.capture_webp(false);
+                        full_webp_bytes = cdp.capture_webp(true);
+                    }
+                }
+            }
+        }
+
+        let find_js = format!(
+            "(()=>{{const dom='{}';const hs=[...document.querySelectorAll('#rso h3, #search h3')];const seen=new Set();let rank=0;for(const h of hs){{const a=h.closest('a')||h.querySelector('a');if(!a)continue;const href=a.href||'';if(!href.startsWith('http'))continue;if(a.closest('[data-text-ad]'))continue;const card=a.closest('div.g, div.MjjYud, div[data-hveid]')||a;if(seen.has(card))continue;seen.add(card);rank++;const cite=(card.querySelector('cite')?.innerText||'');if(href.toLowerCase().includes(dom)||cite.toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom)){{card.scrollIntoView({{block:'center',behavior:'instant'}});const r=card.getBoundingClientRect();const topOff=window.outerHeight-window.innerHeight;return JSON.stringify({{found:true,rank,x:Math.round(window.screenX+r.left),y:Math.round(window.screenY+topOff+r.top),w:Math.round(r.width),h:Math.round(r.height),url:href,title:(h.innerText||'').trim()}});}}}}return JSON.stringify({{found:false,total:rank}});}})()",
+            dom_escaped
+        );
+
+        if let Some(resp) = cdp.eval_js(&find_js) {
+            log_rec(&format!("  page {} find_js resp: {}", page, resp));
+            if let Some(val) = json_extract_value_str(&resp) {
+                if val.contains("\"found\":true") {
+                    let extract_num = |k: &str| -> i32 {
+                        let pat = format!("\"{}\":", k);
+                        val.find(&pat)
+                            .and_then(|i| {
+                                let sub = &val[i + pat.len()..];
+                                let end = sub
+                                    .find(|c: char| !c.is_ascii_digit() && c != '-')
+                                    .unwrap_or(sub.len());
+                                sub[..end].parse().ok()
+                            })
+                            .unwrap_or(0)
+                    };
+                    let rank = extract_num("rank").max(1) as u32;
+                    let rx = extract_num("x");
+                    let ry = extract_num("y");
+                    let rw = extract_num("w").max(320);
+                    let rh = extract_num("h").clamp(70, 260);
+                    found_page = Some(page);
+                    found_rank = Some(rank);
+                    found_url = extract_json_field_str(&val, "url");
+                    found_title = extract_json_field_str(&val, "title");
+
+                    let any_geo = geo.aio_cited || geo.featured_snippet || geo.paa_cited;
+                    let ai_tag = if any_geo { "＋GEO" } else { "" };
+                    let lbl = format!("✅ 第 {} 頁 / 第 {} 名{}", page, rank, ai_tag);
+                    send_status(&format!("{} 找到標的物：{}，畫紅框錄影中…", idx_label, lbl));
+                    // Inject DOM red box + badge on matched card FIRST so cover .jpg, .mp4, and -full.jpg all show it cleanly
+                    let mark_js = format!(
+                        "(()=>{{const dom='{}';const hs=[...document.querySelectorAll('#rso h3,#search h3')];let target=null;for(const h of hs){{const a=h.closest('a')||h.querySelector('a');if(!a||a.closest('[data-text-ad]'))continue;const card=a.closest('div.g,div.MjjYud,div[data-hveid]')||a;const cite=(card.querySelector('cite')?.innerText||'');if((a.href||'').toLowerCase().includes(dom)||cite.toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom)){{target=card;break;}}}}if(!target)return 'NONE';target.style.outline='6px solid #ef4444';target.style.outlineOffset='6px';target.style.borderRadius='10px';target.style.position='relative';const b=document.createElement('div');b.textContent='{}';b.style.cssText='display:inline-block;margin-bottom:6px;padding:3px 10px;border-radius:6px;background:#ef4444;color:#fff;font:700 13px/1.4 system-ui,sans-serif';target.prepend(b);return 'OK';}})()",
+                        dom_escaped,
+                        lbl.replace('\'', "")
+                    );
+                    let _ = cdp.eval_js(&mark_js);
+                    thread::sleep(Duration::from_millis(350));
+                    if let Ok(clbl) = CString::new(lbl.as_str()) {
+                        unsafe { ez2_show_target_red_box(rx, ry, rw, rh, clbl.as_ptr(), 4) };
+                    }
+                    thread::sleep(Duration::from_millis(550));
+                    cover_webp_bytes = cdp.capture_webp(false);
+                    let page_box_js = format!(
+                        "(()=>{{const nav=document.querySelector('div[role=\"navigation\"] table.AaVjTc, #botstuff div[role=\"navigation\"] table, #xjs table, div[role=\"navigation\"] table');if(!nav)return 'NO_NAV';const p=String({});const tds=[...nav.querySelectorAll('td')];let cur=nav.querySelector('td.YyVfkd')||tds.find(td=>!td.querySelector('a')&&new RegExp('(^|\\\\D)'+p+'$').test((td.innerText||'').replace(/\\\\s+/g,'')));if(!cur)return 'NO_CUR';cur.style.outline='4px solid #ef4444';cur.style.outlineOffset='3px';cur.style.borderRadius='8px';cur.style.background='rgba(239,68,68,0.14)';return 'PAGED';}})()",
+                        page
+                    );
+                    let _ = cdp.eval_js(&page_box_js);
+                    if geo.has_aio {
+                        let aio_box_js = format!(
+                            "(()=>{{const cited={};const c=cited?'#7c3aed':'#f59e0b';const st=cited?'5px solid ':'4px dashed ';const txt=cited?'🤖 AI 摘要引用':'🎯 AI 摘要機會區（未引用）';const cand=[...document.querySelectorAll('div[data-attrid=\"wa:/description\"],div.YzCcne,div.M8OgIe,[data-async-type=\"folwr\"]')].find(el=>/AI Overview|AI 摘要/i.test(el.innerText||'')&&el.offsetHeight>60)||[...document.querySelectorAll('h1,h2,h3,div,span')].find(el=>/^(AI Overview|AI 摘要)$/i.test((el.innerText||'').trim()))?.closest('div.MjjYud,div.M8OgIe,div[data-hveid]');if(!cand)return 'NO_AIO_EL';cand.style.outline=st+c;cand.style.outlineOffset='5px';cand.style.borderRadius='10px';const b=document.createElement('div');b.textContent=txt;b.style.cssText='display:inline-block;margin:4px 0 6px;padding:3px 10px;border-radius:6px;background:'+c+';color:#fff;font:700 12.5px/1.4 system-ui,sans-serif';cand.prepend(b);return 'AIO_BOXED';}})()",
+                            if geo.aio_cited { "true" } else { "false" }
+                        );
+                        let _ = cdp.eval_js(&aio_box_js);
+                    }
+                    // Pre-scroll through page to trigger lazy-loaded thumbnails, then return to top so fixed search bar stays at top
+                    let total_h: i64 = cdp
+                        .eval_js("document.documentElement.scrollHeight||document.body.scrollHeight||0")
+                        .and_then(|s| s.split("\"value\":").nth(1)?.split([',', '}']).next()?.trim().parse::<i64>().ok())
+                        .unwrap_or(2400)
+                        .min(12000);
+                    let mut sy = 0i64;
+                    while sy < total_h {
+                        let _ = cdp.eval_js(&format!("window.scrollTo(0,{})", sy));
+                        thread::sleep(Duration::from_millis(90));
+                        sy += 750;
+                    }
+                    let _ = cdp.eval_js("window.scrollTo(0,0);document.querySelectorAll('img[loading=\"lazy\"]').forEach(i=>i.loading='eager');");
+                    thread::sleep(Duration::from_millis(320));
+                    full_webp_bytes = cdp.capture_webp(true);
+                    thread::sleep(Duration::from_millis(700));
+                    break;
+                }
+            }
+        }
+
+        if page < max_pages {
+            thread::sleep(Duration::from_millis(jitter_ms(1100, 2400)));
+            send_status(&format!("{} 第 {} 頁未找到，翻往第 {} 頁…", idx_label, page, page + 1));
+            let next_js = "(()=>{const n=document.querySelector('a#pnnext');if(!n)return 'NONE';n.scrollIntoView({block:'center'});n.click();return 'CLICKED';})()";
+            if let Some(resp) = cdp.eval_js(next_js) {
+                if json_extract_value_str(&resp).as_deref() != Some("CLICKED") {
+                    break;
+                }
+            } else {
+                break;
+            }
+            thread::sleep(Duration::from_millis(700));
+            for _ in 0..20 {
+                if let Some(r) = cdp.eval_js("((document.readyState==='complete' && document.querySelectorAll('#rso h3,#search h3,#captcha-form').length>0) || location.pathname.startsWith('/sorry'))?'SERP_OK':'WAIT'") {
+                    if json_extract_value_str(&r).as_deref() == Some("SERP_OK") {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+
+    stop_screencapture(&mut sc);
+    let _ = chrome.kill();
+    let _ = chrome.wait();
+    let _ = fs::remove_dir_all(&prof_dir);
+
+    let (stamp, date_str, time_str, recorded_at) = now_parts();
+    let slug = slugify(q);
+    let any_geo = geo.aio_cited || geo.featured_snippet || geo.paa_cited;
+    let (save_page, save_rank, has_hit) = match (found_page, found_rank) {
+        (Some(p), Some(r)) => (p, r, true),
+        _ if any_geo => (0, 0, true),
+        _ => (0, 0, false),
+    };
+    if has_hit {
+        let base = if save_page > 0 {
+            format!("{}-{}-{}-p{}r{:02}", slug, gl, stamp, save_page, save_rank)
+        } else {
+            format!("{}-{}-{}-geo", slug, gl, stamp)
+        };
+        let final_mp4 = out_dir.join(format!("{}.mp4", base));
+        let final_webp = out_dir.join(format!("{}.webp", base));
+        let full_name = format!("{}-full.webp", base);
+        let ffmpeg_bin = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+            .iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .copied();
+        if let Some(ff) = ffmpeg_bin {
+            send_status(&format!("{} 壓縮 MP4 影片中…", idx_label));
+            let ok = Command::new(ff)
+                .args([
+                    "-y",
+                    "-i", tmp_mp4.to_str().unwrap_or(""),
+                    "-c:v", "libx264",
+                    "-preset", "fast",
+                    "-crf", "28",
+                    "-vf", "scale=1280:-2",
+                    "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart",
+                    "-an",
+                    final_mp4.to_str().unwrap_or(""),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok && final_mp4.exists() {
+                let _ = fs::remove_file(&tmp_mp4);
+            } else {
+                let _ = fs::rename(&tmp_mp4, &final_mp4);
+            }
+        } else {
+            let _ = fs::rename(&tmp_mp4, &final_mp4);
+        }
+        if let Some(ref bytes) = cover_webp_bytes {
+            let _ = fs::write(&final_webp, bytes);
+        }
+        if let Some(ref bytes) = full_webp_bytes {
+            let _ = fs::write(out_dir.join(&full_name), bytes);
+        }
+        let mp4_kb = fs::metadata(&final_mp4).map(|m| m.len() / 1024).unwrap_or(0);
+        let mut geo_parts = Vec::new();
+        if geo.aio_cited {
+            geo_parts.push(format!("AI摘要第{}引用", geo.aio_cite_rank.max(1)));
+        }
+        if geo.featured_snippet {
+            geo_parts.push("精選摘要".to_string());
+        }
+        if geo.paa_cited {
+            geo_parts.push("PAA引用".to_string());
+        }
+        let ai_str = if geo_parts.is_empty() {
+            String::new()
+        } else {
+            format!("；{}", geo_parts.join("＋"))
+        };
+        let p_label = if save_page > 0 {
+            format!("{} 第{}頁/{:02}名{}", gl.to_uppercase(), save_page, save_rank, ai_str)
+        } else {
+            format!("{} 僅GEO進榜{}", gl.to_uppercase(), ai_str)
+        };
+        let comp_val = if company.is_empty() { domain } else { company };
+        let eff_target_url = if !found_url.is_empty() { found_url.as_str() } else { geo.geo_url.as_str() };
+        let entry = format!(
+            "{{\"status\":\"done\",\"f\":\"{}\",\"cover\":\"{}.webp\",\"full\":\"{}\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"target_url\":\"{}\",\"target_title\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"{}\",\"page\":{},\"rank\":{},\"has_aio\":{},\"aio_cited\":{},\"aio_cite_rank\":{},\"featured_snippet\":{},\"paa_cited\":{},\"ai_cited\":{},\"mp4_kb\":{},\"captcha_type\":\"\",\"captcha_status\":\"none\"}}",
+            json_escape(&base),
+            json_escape(&base),
+            json_escape(&full_name),
+            json_escape(q),
+            json_escape(q),
+            gl,
+            json_escape(city),
+            json_escape(comp_val),
+            json_escape(domain),
+            json_escape(eff_target_url),
+            json_escape(&found_title),
+            date_str,
+            time_str,
+            recorded_at,
+            json_escape(&p_label),
+            save_page,
+            save_rank,
+            geo.has_aio,
+            geo.aio_cited,
+            geo.aio_cite_rank,
+            geo.featured_snippet,
+            geo.paa_cited,
+            any_geo,
+            mp4_kb
+        );
+        upsert_task_json(out_dir, q, gl, domain, &entry);
+        send_status(&format!(
+            "{} ✅ {}{}｜已存 {}.mp4 ({}KB) + 首圖.webp + 全頁-full.webp",
+            idx_label, p_label, if geo.has_aio && !geo.aio_cited { " (有AIO未引用)" } else { "" }, base, mp4_kb
+        ));
+    } else if only_found {
+        let _ = fs::remove_file(&tmp_mp4);
+        let comp_val = if company.is_empty() { domain } else { company };
+        let entry = format!(
+            "{{\"status\":\"done\",\"f\":\"\",\"cover\":\"\",\"full\":\"\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"{} 前{}頁未進榜\",\"page\":0,\"rank\":0,\"has_aio\":{},\"aio_cited\":false,\"aio_cite_rank\":0,\"featured_snippet\":false,\"paa_cited\":false,\"ai_cited\":false,\"mp4_kb\":0,\"captcha_type\":\"\",\"captcha_status\":\"none\"}}",
+            json_escape(q),
+            json_escape(q),
+            gl,
+            json_escape(city),
+            json_escape(comp_val),
+            json_escape(domain),
+            date_str,
+            time_str,
+            recorded_at,
+            gl.to_uppercase(),
+            max_pages,
+            geo.has_aio
+        );
+        upsert_task_json(out_dir, q, gl, domain, &entry);
+        send_status(&format!("{} 前 {} 頁未找到 {}（已標記完成並略過存檔）", idx_label, max_pages, domain));
+    } else {
+        let base = format!("{}-{}-{}-notfound-p{}", slug, gl, stamp, max_pages);
+        let final_mp4 = out_dir.join(format!("{}.mp4", base));
+        let _ = fs::rename(&tmp_mp4, &final_mp4);
+        let mp4_kb = fs::metadata(&final_mp4).map(|m| m.len() / 1024).unwrap_or(0);
+        let comp_val = if company.is_empty() { domain } else { company };
+        let entry = format!(
+            "{{\"status\":\"done\",\"f\":\"{}\",\"cover\":\"\",\"full\":\"\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"{} 前{}頁未進榜\",\"page\":0,\"rank\":0,\"has_aio\":{},\"aio_cited\":false,\"aio_cite_rank\":0,\"featured_snippet\":false,\"paa_cited\":false,\"ai_cited\":false,\"mp4_kb\":{},\"captcha_type\":\"\",\"captcha_status\":\"none\"}}",
+            json_escape(&base),
+            json_escape(q),
+            json_escape(q),
+            gl,
+            json_escape(city),
+            json_escape(comp_val),
+            json_escape(domain),
+            date_str,
+            time_str,
+            recorded_at,
+            gl.to_uppercase(),
+            max_pages,
+            geo.has_aio,
+            mp4_kb
+        );
+        upsert_task_json(out_dir, q, gl, domain, &entry);
+        send_status(&format!("{} 前 {} 頁未找到 {}｜已存 {}.mp4", idx_label, max_pages, domain, base));
+    }
+    Ok(())
+}
+
+fn auto_record_inner(query_str: &str) {
+    let params = parse_query(query_str);
+    let q_raw = params.get("q").cloned().unwrap_or_default();
+    let queries: Vec<String> = q_raw
+        .lines()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let company = params.get("company").cloned().unwrap_or_default().trim().to_string();
+    let raw_domain = params
+        .get("domain")
+        .cloned()
+        .unwrap_or_else(|| "hisstw.com".to_string())
+        .trim()
+        .to_string();
+    let domain = raw_domain
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let default_gl = params.get("gl").cloned().unwrap_or_else(|| "au".to_string());
+    let max_pages: u32 = params
+        .get("maxPages")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3)
+        .clamp(1, 5);
+    let only_found = !matches!(params.get("onlyFound").map(String::as_str), Some("0" | "false" | "False"));
+    let skip_mode = params.get("skipMode").cloned().unwrap_or_else(|| "today".to_string());
+    let city = params.get("city").cloned().unwrap_or_default().trim().to_string();
+    let uule = build_uule(&city);
+    let proxy = params.get("proxy").cloned().unwrap_or_default().trim().to_string();
+    let mut out_dir_str = params
+        .get("outDir")
+        .cloned()
+        .unwrap_or_else(|| "~/Desktop/hisstw/recordings".to_string());
+    if out_dir_str.starts_with("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            out_dir_str = format!("{}/{}", home, &out_dir_str[2..]);
+        }
+    }
+    if queries.is_empty() || domain.is_empty() {
+        send_status("ERR:請輸入至少一個關鍵字與目標網域");
+        return;
+    }
+
+    let out_dir = PathBuf::from(&out_dir_str);
+    if fs::create_dir_all(&out_dir).is_err() {
+        send_status("ERR:無法建立存檔資料夾");
+        return;
+    }
+
+    let (_, today_str, time_now, recorded_now) = now_parts();
+    REC_CANCEL.store(false, Ordering::Relaxed);
+    let mut parsed_tasks: Vec<(String, String)> = Vec::new();
+    for raw_line in &queries {
+        let (q, line_gl) = if let Some((left, right)) = raw_line.split_once('|') {
+            let lgl = right.trim().to_lowercase();
+            let norm = if lgl == "uk" { "gb".to_string() } else if lgl.is_empty() { default_gl.clone() } else { lgl };
+            (left.trim().to_string(), norm)
+        } else {
+            (raw_line.clone(), default_gl.clone())
+        };
+        if !q.is_empty() {
+            parsed_tasks.push((q, line_gl));
+        }
+    }
+    let comp_val = if company.is_empty() { domain.as_str() } else { company.as_str() };
+    for (q, line_gl) in &parsed_tasks {
+        if !is_already_recorded(&out_dir, q, line_gl, &domain, &skip_mode, &today_str) {
+            let pend = format!(
+                "{{\"status\":\"pending\",\"f\":\"\",\"cover\":\"\",\"full\":\"\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"⏳ 待錄製\",\"page\":0,\"rank\":0,\"has_aio\":false,\"aio_cited\":false,\"aio_cite_rank\":0,\"featured_snippet\":false,\"paa_cited\":false,\"ai_cited\":false,\"mp4_kb\":0}}",
+                json_escape(q),
+                json_escape(q),
+                line_gl,
+                json_escape(&city),
+                json_escape(comp_val),
+                json_escape(&domain),
+                today_str,
+                time_now,
+                recorded_now
+            );
+            upsert_task_json(&out_dir, q, line_gl, &domain, &pend);
+        }
+    }
+
+    let total = parsed_tasks.len();
+    let mut ok_count = 0usize;
+    let mut skip_count = 0usize;
+    let mut err_count = 0usize;
+    for (i, (q, line_gl)) in parsed_tasks.iter().enumerate() {
+        if REC_CANCEL.load(Ordering::Relaxed) {
+            send_status(&format!("ERR:已手動停止｜成功 {} / 略過 {} / 失敗 {}", ok_count, skip_count, err_count));
+            return;
+        }
+        let hl = match line_gl.as_str() {
+            "tw" => "zh-TW",
+            "jp" => "ja",
+            _ => "en",
+        };
+        let idx_label = if total > 1 {
+            format!("[{}/{}]", i + 1, total)
+        } else {
+            String::new()
+        };
+        if is_already_recorded(&out_dir, q, line_gl, &domain, &skip_mode, &today_str) {
+            skip_count += 1;
+            send_status(&format!("{} ⏭ 略過已錄：{} ({})", idx_label, q, line_gl.to_uppercase()));
+            continue;
+        }
+        let eff_city: &str = if city == "auto" {
+            match line_gl.as_str() {
+                "au" => "sydney",
+                "us" => "la",
+                "gb" | "uk" => "london",
+                "de" => "berlin",
+                "tw" => "taipei",
+                "ca" => "toronto",
+                "sg" => "singapore",
+                "nz" => "auckland",
+                "jp" => "tokyo",
+                "my" => "kl",
+                _ => "",
+            }
+        } else {
+            city.as_str()
+        };
+        let eff_uule = if city == "auto" {
+            build_uule(eff_city)
+        } else {
+            uule.clone()
+        };
+        match record_one_keyword(q, &company, &domain, line_gl, hl, eff_city, eff_uule.as_deref(), &proxy, max_pages, only_found, &out_dir, &idx_label) {
+            Ok(()) => {
+                ok_count += 1;
+            }
+            Err(err) => {
+                if REC_CANCEL.load(Ordering::Relaxed) {
+                    send_status(&format!("ERR:已手動停止｜成功 {} / 略過 {} / 失敗 {}", ok_count, skip_count, err_count));
+                    return;
+                }
+                err_count += 1;
+                let (_, ed, et, er) = now_parts();
+                let (cap_type, cap_status, cap_cover, disp_err) = if let Some(rest) = err.strip_prefix("CAPTCHA:") {
+                    let mut sp = rest.splitn(2, '|');
+                    let ct = sp.next().unwrap_or("google_sorry").to_string();
+                    let cf = sp.next().unwrap_or("").to_string();
+                    let msg = format!("⚠️ 遇到 Google 真人驗證（{}），已自動止損停止", ct);
+                    (ct, "blocked".to_string(), cf, msg)
+                } else {
+                    (String::new(), "none".to_string(), String::new(), err.clone())
+                };
+                let p_err = if cap_status == "blocked" {
+                    format!("🛡️ 真人驗證（{}）未通過", cap_type)
+                } else {
+                    "❌ 失敗：前次未完成".to_string()
+                };
+                let err_entry = format!(
+                    "{{\"status\":\"error\",\"err_msg\":\"{}\",\"f\":\"\",\"cover\":\"{}\",\"full\":\"\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"{}\",\"page\":0,\"rank\":0,\"has_aio\":false,\"aio_cited\":false,\"aio_cite_rank\":0,\"featured_snippet\":false,\"paa_cited\":false,\"ai_cited\":false,\"mp4_kb\":0,\"captcha_type\":\"{}\",\"captcha_status\":\"{}\"}}",
+                    json_escape(&disp_err),
+                    json_escape(&cap_cover),
+                    json_escape(q),
+                    json_escape(q),
+                    line_gl,
+                    json_escape(&city),
+                    json_escape(comp_val),
+                    json_escape(&domain),
+                    ed,
+                    et,
+                    er,
+                    json_escape(&p_err),
+                    json_escape(&cap_type),
+                    json_escape(&cap_status)
+                );
+                upsert_task_json(&out_dir, q, line_gl, &domain, &err_entry);
+                if cap_status == "blocked" {
+                    send_status(&format!("ERR:{}（可在 Chrome 手動驗證或更換網路後按「▶ 續跑」）", disp_err));
+                    return;
+                }
+                if total == 1 {
+                    send_status(&format!("ERR:{}", disp_err));
+                    return;
+                }
+                send_status(&format!("{} ❌ 失敗（已標記待續跑，繼續下一筆）：{}", idx_label, disp_err));
+            }
+        }
+        if i + 1 < total {
+            let wait_ms = if (i + 1) % 5 == 0 {
+                jitter_ms(16000, 26000)
+            } else {
+                jitter_ms(5500, 12500)
+            };
+            let wait_s = (wait_ms + 500) / 1000;
+            send_status(&format!("[{}/{}] 隨機防 Bot 冷卻等待 {} 秒…", i + 1, total, wait_s));
+            let steps = (wait_ms / 500).max(1);
+            for _ in 0..steps {
+                if REC_CANCEL.load(Ordering::Relaxed) {
+                    send_status(&format!("ERR:已手動停止｜成功 {} / 略過 {} / 失敗 {}", ok_count, skip_count, err_count));
+                    return;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+    send_status(&format!("DONE:全部 {} 筆執行完畢（成功 {} / 略過 {} / 失敗 {}）｜清單索引：{}/index.json", total, ok_count, skip_count, err_count, out_dir.display()));
+}
+
+struct RunningGuard;
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        REC_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+fn start_record_bg(query_str: String) -> bool {
+    if REC_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    thread::spawn(move || {
+        let _guard = RunningGuard;
+        auto_record_inner(&query_str);
+    });
+    true
+}
+
+fn send_http(mut stream: TcpStream, status: &str, ctype: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status,
+        ctype,
+        body.as_bytes().len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn json_to_query(body: &str) -> String {
+    let t = body.trim();
+    if !t.starts_with('{') {
+        return t.to_string();
+    }
+    let mut pairs: Vec<String> = Vec::new();
+    for key in ["q", "domain", "gl", "company", "maxPages", "city", "proxy", "skipMode", "onlyFound", "outDir"] {
+        let pat_k = format!("\"{}\"", key);
+        let mut search_from = 0usize;
+        while let Some(pos) = t[search_from..].find(&pat_k) {
+            let abs = search_from + pos + pat_k.len();
+            let after_k = t[abs..].trim_start();
+            if !after_k.starts_with(':') {
+                search_from = abs;
+                continue;
+            }
+            let after_colon = after_k[1..].trim_start();
+            if after_colon.starts_with('"') {
+                let mut val = String::new();
+                let mut chars = after_colon[1..].chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        if let Some(nc) = chars.next() {
+                            match nc {
+                                'n' => val.push('\n'),
+                                'r' => {}
+                                't' => val.push('\t'),
+                                '"' => val.push('"'),
+                                '\\' => val.push('\\'),
+                                'u' => {
+                                    let hex: String = chars.by_ref().take(4).collect();
+                                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                                        if let Some(ch) = char::from_u32(code) {
+                                            val.push(ch);
+                                        }
+                                    }
+                                }
+                                _ => val.push(nc),
+                            }
+                        }
+                    } else if c == '"' {
+                        break;
+                    } else {
+                        val.push(c);
+                    }
+                }
+                pairs.push(format!("{}={}", key, percent_encode(&val)));
+            } else {
+                let end = after_colon
+                    .find(|c: char| c == ',' || c == '}' || c.is_whitespace())
+                    .unwrap_or(after_colon.len());
+                let num = &after_colon[..end];
+                if !num.is_empty() && num != "null" {
+                    pairs.push(format!("{}={}", key, percent_encode(num.trim_matches('"'))));
+                }
+            }
+            break;
+        }
+    }
+    pairs.join("&")
+}
+
+fn handle_http_client(mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            let lower = line.to_ascii_lowercase();
+                            if let Some(v) = lower.strip_prefix("content-length:") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_len {
+                        break;
+                    }
+                }
+                if buf.len() > 256 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let raw = String::from_utf8_lossy(&buf).to_string();
+    let first_line = raw.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let target = parts.next().unwrap_or("/");
+    let (path, qs) = target.split_once('?').unwrap_or((target, ""));
+    let body = header_end.map(|he| String::from_utf8_lossy(&buf[he..]).to_string()).unwrap_or_default();
+
+    if method == "OPTIONS" {
+        send_http(stream, "204 No Content", "text/plain", "");
+        return;
+    }
+
+    match (method, path) {
+        ("GET", "/health") => {
+            let (mut ax, mut sc, mut ch, mut ff) = (0i32, 0i32, 0i32, 0i32);
+            unsafe { ez2_get_perm_flags(&mut ax, &mut sc, &mut ch, &mut ff) };
+            let running = REC_RUNNING.load(Ordering::Acquire);
+            let out = format!(
+                "{{\"ok\":true,\"version\":\"2.9.30\",\"ax\":{},\"screen\":{},\"chrome\":{},\"ffmpeg\":{},\"running\":{}}}",
+                ax != 0, sc != 0, ch != 0, ff != 0, running
+            );
+            send_http(stream, "200 OK", "application/json", &out);
+        }
+        ("GET", "/status") => {
+            let running = REC_RUNNING.load(Ordering::Acquire);
+            let m = REC_LOGS.get_or_init(|| Mutex::new(Vec::new()));
+            let logs_json = if let Ok(v) = m.lock() {
+                v.iter().map(|s| format!("\"{}\"", json_escape(s))).collect::<Vec<_>>().join(",")
+            } else {
+                String::new()
+            };
+            let out = format!("{{\"running\":{},\"logs\":[{}]}}", running, logs_json);
+            send_http(stream, "200 OK", "application/json", &out);
+        }
+        ("POST", "/stop") | ("GET", "/stop") => {
+            REC_CANCEL.store(true, Ordering::Relaxed);
+            send_http(stream, "200 OK", "application/json", "{\"stopping\":true}");
+        }
+        ("POST", "/record") | ("GET", "/record") => {
+            let (mut _ax, mut sc, mut _ch, mut _ff) = (0i32, 0i32, 0i32, 0i32);
+            unsafe { ez2_get_perm_flags(&mut _ax, &mut sc, &mut _ch, &mut _ff) };
+            if sc == 0 {
+                send_http(stream, "403 Forbidden", "application/json", "{\"error\":\"missing_screen_recording_permission\"}");
+                return;
+            }
+            let effective_qs = if !body.trim().is_empty() {
+                json_to_query(&body)
+            } else {
+                qs.to_string()
+            };
+            if effective_qs.trim().is_empty() {
+                send_http(stream, "400 Bad Request", "application/json", "{\"error\":\"missing_query_params\"}");
+                return;
+            }
+            if start_record_bg(effective_qs) {
+                send_http(stream, "200 OK", "application/json", "{\"started\":true}");
+            } else {
+                send_http(stream, "409 Conflict", "application/json", "{\"error\":\"already_running\"}");
+            }
+        }
+        ("GET", "/results") => {
+            let params = parse_query(qs);
+            let mut dir = params.get("dir").cloned().unwrap_or_else(|| "~/Desktop/hisstw/recordings".to_string());
+            if dir.starts_with("~/") {
+                if let Ok(home) = std::env::var("HOME") {
+                    dir = format!("{}/{}", home, &dir[2..]);
+                }
+            }
+            let idx_path = PathBuf::from(dir).join("index.json");
+            let txt = fs::read_to_string(idx_path).unwrap_or_else(|_| "[]".to_string());
+            send_http(stream, "200 OK", "application/json", &txt);
+        }
+        _ => {
+            send_http(stream, "404 Not Found", "application/json", "{\"error\":\"not_found\",\"endpoints\":[\"/health\",\"/status\",\"/record\",\"/stop\",\"/results\"]}");
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ez2_start_http_api() {
+    if API_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    thread::spawn(|| {
+        if let Ok(listener) = TcpListener::bind("127.0.0.1:19527") {
+            for stream in listener.incoming().flatten() {
+                thread::spawn(|| handle_http_client(stream));
+            }
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn ez2_stop_auto_record() {
+    REC_CANCEL.store(true, Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "C" fn ez2_handle_url(url_ptr: *const c_char) {
+    if url_ptr.is_null() {
+        return;
+    }
+    let c_str = unsafe { CStr::from_ptr(url_ptr) };
+    if let Ok(s) = c_str.to_str() {
+        handle_url_inner(s);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ez2_start_auto_record(query_ptr: *const c_char) {
+    if query_ptr.is_null() {
+        return;
+    }
+    let c_str = unsafe { CStr::from_ptr(query_ptr) };
+    if let Ok(s) = c_str.to_str() {
+        let _ = start_record_bg(s.to_string());
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ez2_show_info() {
+    show_dialog("Ez2 無痕查看（Rust 版）已就緒！\n\n「輔助使用」權限已開啟，直接從報告 HTML 點擊無痕按鈕即可自動執行。");
+}
+
+#[no_mangle]
+pub extern "C" fn ez2_show_setup_guide() {
+    show_settings_dialog(
+        "首次安裝設定流程（僅需一次）：\n\n1. 建議將「Ez2 無痕查看.app」拖進「應用程式」資料夾（若已在內可略過）。\n2. 點下方「前往系統設定」，在「輔助使用」列表中打開「Ez2 無痕查看」的開關。\n3. 回到報告 HTML 點擊無痕按鈕，即可自動開無痕、紅框閃爍並輸入搜尋。\n\n（若第一次按下按鈕時跳出「自動化」詢問，請按允許）",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    );
+}
