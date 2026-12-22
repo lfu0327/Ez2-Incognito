@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "ez2_incognito"
-version = "2.9.32"
+version = "2.9.33"

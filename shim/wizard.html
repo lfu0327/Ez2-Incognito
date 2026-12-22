@@ -244,6 +244,20 @@ body.tab4 .res-box{display:block!important}
 .kw-land:hover{color:#0891b2;text-decoration:underline}
 .rcard .kw-land{max-width:100%}
 .url-warn{display:inline-flex;align-items:center;justify-content:center;padding:0 4px;border-radius:4px;font-size:10px;font-weight:700;background:color-mix(in srgb,#f59e0b 18%,var(--bg));border:1px solid color-mix(in srgb,#f59e0b 48%,var(--line));color:#d97706;cursor:help;white-space:nowrap;line-height:1.35}
+.iss-btn{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap;border:1px solid var(--line);background:var(--bg);color:var(--ink);transition:all .14s}
+.iss-btn.err{background:color-mix(in srgb,#e11d48 14%,var(--bg));border-color:color-mix(in srgb,#e11d48 45%,var(--line));color:#e11d48}
+.iss-btn.err:hover{background:#e11d48;border-color:#e11d48;color:#fff}
+.iss-btn.warn{background:color-mix(in srgb,#f59e0b 16%,var(--bg));border-color:color-mix(in srgb,#f59e0b 52%,var(--line));color:#d97706}
+.iss-btn.warn:hover{background:#d97706;border-color:#d97706;color:#fff}
+.iss-btn.opp{background:color-mix(in srgb,#7c3aed 13%,var(--bg));border-color:color-mix(in srgb,#7c3aed 42%,var(--line));color:#7c3aed}
+.iss-btn.opp:hover{background:#7c3aed;border-color:#7c3aed;color:#fff}
+.iss-list{display:flex;flex-direction:column;gap:8px;max-height:60vh;overflow:auto;padding-right:2px;margin-top:8px}
+.iss-card{padding:10px 12px;border-radius:9px;border:1px solid var(--line);border-left:4px solid #f59e0b;background:var(--bg);font-size:12px;line-height:1.5}
+.iss-card.err{border-left-color:#e11d48}
+.iss-card.opp{border-left-color:#7c3aed}
+.iss-hd{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px}
+.iss-fix{margin-top:5px;padding:5px 8px;border-radius:6px;background:color-mix(in srgb,#0891b2 8%,var(--panel));border:1px dashed color-mix(in srgb,#0891b2 34%,var(--line));font-size:11.3px;color:var(--ink)}
+.iss-acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
 .comp-icons{display:inline-flex;align-items:center;vertical-align:middle;padding:1px 4px 1px 6px;border-radius:999px;border:1px solid transparent;cursor:pointer;transition:background .14s,border-color .14s;flex-shrink:0}
 .comp-icons:hover{background:color-mix(in srgb,#0891b2 12%,var(--bg));border-color:color-mix(in srgb,#0891b2 38%,var(--line))}
 .c-ico{width:16px;height:16px;border-radius:50%;background:var(--card);border:1.5px solid var(--line);display:inline-flex;align-items:center;justify-content:center;overflow:hidden;margin-left:-4px;position:relative;flex-shrink:0;box-shadow:0 1px 3px rgba(0,0,0,.16)}
@@ -371,7 +385,7 @@ body.client-mode .internal-only{display:none!important}
   <div class="status-bar">
     <div class="status-pill">
       <span>Ez2 無痕查看</span>
-      <small id="verTag" style="font-size:11.5px;opacity:.75;font-weight:600;user-select:none">v2.9.32</small>
+      <small id="verTag" style="font-size:11.5px;opacity:.75;font-weight:600;user-select:none">v2.9.33</small>
       <span id="authBadge" class="badge-wait">檢查中</span>
     </div>
     <div style="display:flex;align-items:center;gap:10px">
@@ -525,7 +539,8 @@ body.client-mode .internal-only{display:none!important}
           <option value="geo_hit">🤖 有 GEO 引用</option>
           <option value="geo_opp">🎯 有 AIO 未引用</option>
           <option value="hidden" class="internal-only">🟣 (隱) 暫緩請款儲備池</option>
-          <option value="url_warn" class="internal-only">⚠️ 著陸頁網址待檢</option>
+          <option value="has_issue" class="internal-only">⚠️ 有診斷問題／異常項目</option>
+          <option value="url_warn" class="internal-only">🔗 僅著陸頁網址／語系問題</option>
           <option value="pending" class="internal-only">⏳ 未完成 / 失敗</option>
           <option value="notfound" class="internal-only">⚠️ 前 N 頁未進榜</option>
         </select>
@@ -555,7 +570,7 @@ body.client-mode .internal-only{display:none!important}
   </div>
   <div id="wizMain">
   <div class="hd">
-    <h2>Mac「Ez2 無痕查看」首次安裝教學 <small style="font-size:11.5px;opacity:.7;font-weight:600">v2.9.32</small></h2>
+    <h2>Mac「Ez2 無痕查看」首次安裝教學 <small style="font-size:11.5px;opacity:.7;font-weight:600">v2.9.33</small></h2>
     <span id="prog" style="font-size:12.5px;color:var(--muted)">0／6 已確認</span>
   </div>
   <div id="wizTrustBar" class="trust-bar">
@@ -636,6 +651,23 @@ body.client-mode .internal-only{display:none!important}
   </div>
 </div>
 
+<div class="edit-m" id="issueM">
+  <div class="edit-card" style="width:min(780px,96vw)">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+      <div>
+        <h3 id="issTtl" style="margin:0;font-size:15.5px">⚠️ SEO／GEO 問題診斷清單</h3>
+        <div id="issSub" style="font-size:11.5px;color:var(--muted);margin-top:2px"></div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn" id="issCopyBtn" style="padding:4px 10px;font-size:11.5px;border-color:#0891b2;color:#0891b2;font-weight:700">📋 一鍵複製問題修復清單</button>
+        <button type="button" class="btn" id="issCls" style="padding:4px 10px;font-size:11.5px">關閉 ✕</button>
+      </div>
+    </div>
+    <div class="kh-tabs" id="issTabs"></div>
+    <div class="iss-list" id="issList"></div>
+  </div>
+</div>
+
 <div class="ez-toast" id="ezToast"></div>
 <div class="serp-pop" id="serpPop"></div>
 <div class="comp-pop" id="compPop"></div>
@@ -669,7 +701,7 @@ body.client-mode .internal-only{display:none!important}
   - 全域 暗/亮 模式 (localStorage: ez2_theme)；連點左上版號 (#verTag) 3 下開啟本「開發與系統 Log」彩蛋視窗
   - Tab 1~2：首次教學 6 步驟 + 前置固定憑證/雙權限即時重檢 + 移除授權二次安裝
   - Tab 3：自動錄影控制台 (10國 35+ 城市 UULE 預設+依國別動態下拉+任意手打區域/Proxy/續跑未完成/僅留進榜/批次進度條與預估剩餘時間 ETA)
-  - Tab 4：預設明細表格、🟣(隱) 分期請款儲備開關 (一鍵雙出老闆對內版 vs 客戶請款版：可選完全隱藏或僅隱去影片)、著陸頁錯配/複製後綴黃燈診斷、首頁競爭對手僅以對應網站 Icon 疊放並於 Hover 時展開排行對照卡 (#compPop)、SEO名次與US(01)膠囊 hover 1 秒緩升無痕搜尋查看卡、歷史時間軸多競爭對手＋我方平滑三次貝茲曲線圖 (支援圖例 Hover 單獨高亮與點擊開關特定競品曲線)、舊期 MP4 瘦身、匯出 HTML / 交付包 ZIP
+  - Tab 4：預設明細表格、🟣(隱) 分期請款儲備開關 (一鍵雙出老闆對內版 vs 客戶請款版)、獨立【問題診斷】排序專欄＋點擊開啟【問題診斷清單彈窗 #issueM】(涵蓋重複序號網址、跨國語系路徑錯配、同詞多頁著陸頁飄移、掉出首頁/掉出榜、驗證阻擋/缺檔、首頁未獲AIO引用，支援單筆與全專案檢視及一鍵複製修復清單)、首頁競品僅顯示對應網站 Icon 並於 Hover 展開排行卡 (#compPop)、SEO名次與US(01)膠囊 hover 1 秒緩升無痕搜尋查看卡、歷史時間軸多競品＋我方平滑曲線圖、舊期 MP4 瘦身、匯出 HTML / 交付包 ZIP
 • 實際運行與必同步部署位置（只編譯 dist/ 不會更新使用者正在開的 App！）：
   - 主程式運行位置：/Users/andyimkt/Applications/Ez2 無痕查看.app（LaunchServices URL Scheme 與 :19527 服務所在）
   - 專案資料夾副本：/Users/andyimkt/Desktop/hisstw/Ez2 無痕查看.app 與 Ez2Incognito-macOS.zip
@@ -760,7 +792,7 @@ window.enterDockMode=function(){
   dockBlinkOn=true;
   cur=1;
   render();
-  document.querySelector('.hd h2').textContent='邊看邊設定 v2.9.32（懸浮）';
+  document.querySelector('.hd h2').textContent='邊看邊設定 v2.9.33（懸浮）';
   prog.textContent='對照步驟 2→6';
   go.disabled=false;
   go.classList.remove('locked');
@@ -784,6 +816,7 @@ const accToggle=document.getElementById('accToggle'), accLbl=document.getElement
 const authBadge=document.getElementById('authBadge'), verNote=document.getElementById('verNote');
 const btnTheme=document.getElementById('btnTheme');
 const DEV_CHANGELOG=[
+  '[v2.9.33] Tab 4 新增獨立【問題診斷】欄位＋點擊開啟【問題診斷清單彈窗】（自動彙整網址序號後綴、跨國語系錯配、歷史著陸頁飄移、掉出首頁/掉出榜、驗證阻擋/缺檔、首頁未獲 AIO 引用，支援單筆／全專案切換與一鍵複製修復清單；對客戶模式自動隱藏）',
   '[v2.9.32] 競爭對手升級【僅顯示對應網站 Icon、Hover 展開首頁競品排行卡】＋ 歷史時間軸彈窗繪入【多競爭對手平滑走勢曲線與互動圖例對照】（Rust 引擎擴充掃描首頁前 8 名競品）',
   '[v2.9.31] 六大升級一次到位：① 內建 🟣(隱) 分期請款儲備開關（一鍵雙出對內版/客戶請款版）② 同批次共用乾淨無痕視窗＋跳驗證保留視窗供真人親手過關 ③ 搜尋框停 2 秒＋真人節奏逐字輸入按 Enter ④ 順手擷取同頁前 3 競爭對手網域 ⑤ 著陸頁網址複製後綴／語系錯配自動黃燈診斷 ⑥ 本機 Git 版控保護＋舊期重複 MP4 一鍵瘦身',
   '[v2.9.30] 區域 (UULE) 全面升級【預設代表城市＋依國別動態下拉＋自由手打】（1秒緩升查看卡即時更新搜尋網址、Tab3 自動錄影、編輯彈窗與匯出 HTML 同步支援 35+ 城市與任意自訂區域）',
@@ -1517,6 +1550,7 @@ function getFilteredResults(){
     if(fs==='geo_hit' && !(r.aio_cited || r.featured_snippet || r.paa_cited || r.ai_cited)) continue;
     if(fs==='geo_opp' && !(r.has_aio && !r.aio_cited)) continue;
     if(fs==='hidden' && !r.client_hidden) continue;
+    if(fs==='has_issue' && !collectRowIssues(r).length) continue;
     if(fs==='url_warn' && !diagnoseLandingUrl(r)) continue;
     if(fs==='pending' && !isPend) continue;
     if(fs==='notfound' && (isPend || r.page!==0)) continue;
@@ -1874,9 +1908,264 @@ function diagnoseLandingUrl(r){
     }
   }else if(glUp==='TW' && /\/en(\/|$)/i.test(pathOnly) && /[\u4e00-\u9fff]/.test(r.q||r.k||'')){
     issues.push('台灣繁中關鍵字卻排進 /en/ 英文頁，建議檢查繁中對應頁內部連結與語系標記');
+  }else if(glUp==='DE' && /\/en(\/|$)/i.test(pathOnly)){
+    issues.push('德國 (DE) 搜尋卻排進 /en/ 英文路徑，若有德語對應頁建議補齊 hreflang="de" 與在地化標題以穩固首頁排名');
+  }else if(glUp==='JP' && /\/en(\/|$)/i.test(pathOnly)){
+    issues.push('日本 (JP) 搜尋卻排進 /en/ 英文路徑，建議檢查日語對應頁與 hreflang="ja" 標記');
   }
   return issues.join('；');
 }
+function collectRowIssues(r){
+  if(!r) return [];
+  const list=[];
+  const qk=(r.q||r.k||'').toLowerCase(), comp=(r.company||r.domain||'').toLowerCase(), glLow=(r.gl||'').toLowerCase(), glUp=glLow.toUpperCase();
+  const hist=gResRaw.filter(x=>(x.q||x.k||'').toLowerCase()===qk && (x.company||x.domain||'').toLowerCase()===comp && (x.gl||'').toLowerCase()===glLow).sort((a,b)=>(a.recorded_at||'').localeCompare(b.recorded_at||''));
+  const doneHist=hist.filter(x=>x.status!=='pending' && x.status!=='error');
+  const prevDone=doneHist.length>=2?doneHist[doneHist.length-2]:null;
+
+  // 1) Recording / CAPTCHA / missing file issues
+  if(r.captcha_status==='blocked' || r.status==='error'){
+    const kind=capKindLabel(r.captcha_type);
+    list.push({
+      sev:'err',cat:'錄製與驗證',short:'驗證阻擋',
+      title:`錄製遭 Google ${kind} 阻擋未完成`,
+      detail:`最新一次於 ${r.recorded_at||r.date||''} 執行時觸發「${kind}」，目前無該期有效排名實證。`,
+      fix:'建議切換乾淨 IP／手機熱點，或於執行時在保留的 Chrome 視窗親手完成一次真人驗證後點「🔄 重錄驗證」。',
+      url:''
+    });
+  }
+  if(r._missing){
+    list.push({
+      sev:'err',cat:'錄製與驗證',short:'實證檔遺失',
+      title:'實證截圖或 MP4 影片檔案遺失',
+      detail:`找不到檔案：${(r._missingFiles||[]).join(', ')||'媒體檔'}`,
+      fix:'請點擊「🔄 重錄驗證」重新產出完整紅框截圖與 MP4，或清理遺失紀錄。',
+      url:''
+    });
+  }else if(r.page>0 && !r.cover && !r.full && !r.f && !r._clientNoMedia){
+    list.push({
+      sev:'warn',cat:'錄製與驗證',short:'缺實證媒體',
+      title:'有排名紀錄但缺少截圖／MP4 實證檔案',
+      detail:`目前登記為 P${r.page} #${r.rank}，但無對應截圖或錄影檔可供查驗。`,
+      fix:'建議點擊「🔄 重錄驗證」補齊無痕搜尋紅框全頁截圖與 MP4 影片。',
+      url:''
+    });
+  }
+
+  // 2) Rank drop / fell off Page 1 / fell out of rankings
+  if(r._delta===-99 || (r.page===0 && r.status==='done' && prevDone && prevDone.page>0)){
+    const prevLbl=prevDone?`P${prevDone.page} #${prevDone.rank}`:'前期進榜';
+    list.push({
+      sev:'err',cat:'排名波動',short:'掉出榜',
+      title:`排名掉出前 N 頁（${prevLbl} → 未進榜）`,
+      detail:`前期曾排在 ${prevLbl}，本期（${r.recorded_at||r.date||''}）於前 N 頁未尋獲目標網域。`,
+      fix:'請先以「🕶️ 無痕查 SERP」確認是否受區域 UULE 差異影響，並檢查原進榜頁 Title、內外部連結與近期首頁競爭對手變化。',
+      url:(resolveLandingInfo(r)?.url||'')
+    });
+  }else if(r.page>=2 && prevDone && prevDone.page===1){
+    const drop=((r.page-1)*10+r.rank)-((prevDone.page-1)*10+prevDone.rank);
+    list.push({
+      sev:'err',cat:'排名波動',short:'跌出第1頁',
+      title:`排名跌出第 1 頁（P1 #${prevDone.rank} → P${r.page} #${r.rank}，▼-${drop}）`,
+      detail:`從首頁第 ${prevDone.rank} 名退至第 ${r.page} 頁第 ${r.rank} 名（總排 #${(r.page-1)*10+r.rank}），曝光與點擊率將明顯下降。`,
+      fix:'建議打開「📈 歷史曲線」比對超車的競爭對手頁面內容深度，強化該頁 H2 痛點段落、內部錨點連結與語系相符度。',
+      url:(resolveLandingInfo(r)?.url||'')
+    });
+  }else if(typeof r._delta==='number' && r._delta<=-3 && r._delta>-90){
+    list.push({
+      sev:'warn',cat:'排名波動',short:`下滑${r._delta}名`,
+      title:`單期名次明顯下滑（▼${r._delta} 名，目前 P${r.page} #${r.rank}）`,
+      detail:`名次較上一期退後 ${Math.abs(r._delta)} 名。`,
+      fix:'建議觀察同頁超車競品的標題與內容更新，必要時補充最新實績圖片與常見問答。',
+      url:(resolveLandingInfo(r)?.url||'')
+    });
+  }
+
+  // 3) Landing URL structure & cross-country language mismatch
+  const info=resolveLandingInfo(r);
+  if(r.page>0 && info && !info.isHomeFallback && !info.isHist){
+    let dec=info.url;
+    try{dec=decodeURIComponent(info.url);}catch(e){}
+    const pathOnly=dec.replace(/^https?:\/\/[^/]+/i,'');
+    if(/(-複製|copy|-\d+\/?$|\?p=\d+|sample-page)/i.test(pathOnly)){
+      list.push({
+        sev:'warn',cat:'網址架構',short:'網址後綴 -2',
+        title:'進榜網址帶有複製或序號後綴（疑似重複頁面分散權重）',
+        detail:`Google 目前帶入的網址為：${dec}`,
+        fix:'請檢查 WordPress／CMS 是否存在舊草稿或重複發佈頁（無 -2 的原網址），建議設定 301 轉址或統一 <link rel="canonical"> 收斂權重。',
+        url:info.url
+      });
+    }
+    if(['AU','US','GB','UK','CA','SG','NZ','MY'].includes(glUp)){
+      if(/\/blog-de(\/|$)/i.test(pathOnly)){
+        list.push({
+          sev:'warn',cat:'網址架構',short:'語系錯配(/blog-de)',
+          title:`英語系市場 (${glUp}) 卻排進德文分類路徑 (/blog-de)`,
+          detail:`進榜網址：${dec}`,
+          fix:'請修正該文章分類路徑為 /en/ 英文正式網址並補上 hreflang="en" 與 301 轉址，避免英語買家看到德文路徑降低點擊信任。',
+          url:info.url
+        });
+      }else if(!/\/en(\/|$)/i.test(pathOnly) && /[\u4e00-\u9fff]/.test(pathOnly)){
+        list.push({
+          sev:'warn',cat:'網址架構',short:'語系錯配(中文頁)',
+          title:`英語系市場 (${glUp}) 卻排進中文網址`,
+          detail:`進榜網址：${dec}`,
+          fix:'建議建立或強化對應 /en/ 英文頁內部連結，並於中英雙頁互設雙向 hreflang 標記。',
+          url:info.url
+        });
+      }
+    }else if(glUp==='TW' && /\/en(\/|$)/i.test(pathOnly) && /[\u4e00-\u9fff]/.test(r.q||r.k||'')){
+      list.push({
+        sev:'warn',cat:'網址架構',short:'語系錯配(/en/)',
+        title:'台灣 (TW) 繁中關鍵字卻排進 /en/ 英文頁',
+        detail:`進榜網址：${dec}`,
+        fix:'請檢查繁中版對應頁面是否缺少關鍵字標題或被設為 canonical 至英文頁，補齊 hreflang="zh-Hant-TW"。',
+        url:info.url
+      });
+    }else if((glUp==='DE'||glUp==='JP') && /\/en(\/|$)/i.test(pathOnly)){
+      list.push({
+        sev:'warn',cat:'網址架構',short:`${glUp}排進英文頁`,
+        title:`${glUp==='DE'?'德國 (DE)':'日本 (JP)'} 市場排進 /en/ 英文頁（語系在地化檢查）`,
+        detail:`進榜網址：${dec}`,
+        fix:`若官網已有 ${glUp==='DE'?'德文':'日文'} 對應頁，請補上雙向 hreflang="${glUp==='DE'?'de':'ja'}"；若以英文頁全球投遞，建議在頁面補充當地規格詞以穩固首頁排名。`,
+        url:info.url
+      });
+    }
+  }
+
+  // 4) Historical URL cannibalization (same keyword + gl ranked with >=2 distinct non-home URLs)
+  const distinctUrls=[...new Set(doneHist.filter(x=>x.page>0&&(x.target_url||x.url)).map(x=>(x.target_url||x.url).trim().replace(/\/+$/,'')))];
+  if(distinctUrls.length>=2){
+    list.push({
+      sev:'warn',cat:'網址架構',short:'多頁權重互打',
+      title:`同關鍵字出現 ${distinctUrls.length} 個不同進榜網址（著陸頁飄移 Cannibalization）`,
+      detail:`歷期切換過的網址：${distinctUrls.map(formatShortLanding).join(' ↔ ')}`,
+      fix:'同一關鍵字有多頁互相競爭會導致名次忽高忽低，建議選定單一主力頁，將次要頁以內部錨點連回主力頁或整併內容。',
+      url:distinctUrls[distinctUrls.length-1]
+    });
+  }
+
+  // 5) High-value Page-1 GEO gap (already ranked Page 1, AIO present on SERP, but our domain not cited)
+  if(r.page===1 && r.has_aio && !r.aio_cited && !r.ai_cited){
+    list.push({
+      sev:'opp',cat:'GEO 搶位機會',short:'P1未獲AIO',
+      title:`已排進第 1 頁 (#${r.rank}) 且搜尋頁出現 AI 摘要，但尚未引用我方`,
+      detail:`此詞已具備 Google 首頁高權重（P1 #${r.rank}），是搶下上方亮紫 AI Overview 引用的最高勝率標的。`,
+      fix:'建議在該進榜頁前段加入 40~60 字直接定義摘要（TL;DR）、規格對照表與 3~5 題靜態 FAQPage JSON-LD 結構化資料。',
+      url:(info?.url||'')
+    });
+  }
+  return list;
+}
+function issueSeverityScore(issues){
+  if(!issues||!issues.length) return 0;
+  let s=issues.length;
+  if(issues.some(x=>x.sev==='err')) s+=100;
+  else if(issues.some(x=>x.sev==='warn')) s+=50;
+  else s+=10;
+  return s;
+}
+function issueCellHtml(r){
+  const issues=collectRowIssues(r);
+  if(!issues.length) return `<span style="color:var(--muted);opacity:.42;font-size:11px">✓ 無異常</span>`;
+  const hasErr=issues.some(x=>x.sev==='err');
+  const hasWarn=issues.some(x=>x.sev==='warn');
+  const cls=hasErr?'err':(hasWarn?'warn':'opp');
+  const ico=hasErr?'🔴':(hasWarn?'⚠️':'💡');
+  return `<button type="button" class="iss-btn ${cls}" onclick="event.stopPropagation();openIssueModal(${r._rawIdx})" title="點擊查看 ${issues.length} 項問題清單與修復建議">${ico} ${issues.length} 項 · ${escH(issues[0].short)}</button>`;
+}
+let gIssState={rawIdx:-1,cat:'ALL'};
+window.openIssueModal=function(rawIdx, initCat){
+  gIssState={rawIdx:(typeof rawIdx==='number'?rawIdx:-1),cat:initCat||'ALL'};
+  renderIssueModal();
+  document.getElementById('issueM').classList.add('open');
+};
+window.setIssMode=function(rawIdx,cat){
+  gIssState.rawIdx=rawIdx;
+  gIssState.cat=cat||'ALL';
+  renderIssueModal();
+};
+function getAllLatestIssueRows(){
+  const latest=computeLatestWithDelta(gResRaw);
+  const out=[];
+  for(const r of latest){
+    const issues=collectRowIssues(r);
+    if(issues.length) out.push({r,issues,score:issueSeverityScore(issues)});
+  }
+  return out.sort((a,b)=>b.score-a.score);
+}
+function renderIssueModal(){
+  const allGroups=getAllLatestIssueRows();
+  const totalIssues=allGroups.reduce((acc,g)=>acc+g.issues.length,0);
+  const isSingle=(gIssState.rawIdx>=0 && !!gResRaw[gIssState.rawIdx]);
+  let singleGroup=null;
+  if(isSingle){
+    const base=gResRaw[gIssState.rawIdx];
+    const matchLatest=allGroups.find(g=>(g.r.q||g.r.k)=== (base.q||base.k) && (g.r.gl||'').toLowerCase()===(base.gl||'').toLowerCase() && (g.r.company||g.r.domain||'')===(base.company||base.domain||''));
+    singleGroup=matchLatest||{r:base,issues:collectRowIssues(base)};
+  }
+  document.getElementById('issTtl').textContent=isSingle?`⚠️ 問題診斷：${singleGroup.r.q||singleGroup.r.k} (${(singleGroup.r.gl||'').toUpperCase()})`:`⚠️ 全專案問題診斷清單`;
+  document.getElementById('issSub').textContent=`全專案最新一期共偵測出 ${allGroups.length} 筆關鍵字、合計 ${totalIssues} 項待處理問題／優化機會（對客戶模式會自動隱藏）`;
+
+  const errCnt=allGroups.reduce((s,g)=>s+g.issues.filter(x=>x.sev==='err').length,0);
+  const warnCnt=allGroups.reduce((s,g)=>s+g.issues.filter(x=>x.sev==='warn').length,0);
+  const oppCnt=allGroups.reduce((s,g)=>s+g.issues.filter(x=>x.sev==='opp').length,0);
+
+  let tabs='';
+  if(singleGroup){
+    tabs+=`<button type="button" class="kh-tab ${isSingle?'on':''}" onclick="setIssMode(${gIssState.rawIdx},'ALL')">📍 單筆明細 (${singleGroup.issues.length})</button>`;
+  }
+  tabs+=`<button type="button" class="kh-tab ${!isSingle&&gIssState.cat==='ALL'?'on':''}" onclick="setIssMode(-1,'ALL')">📋 全專案總覽 (${totalIssues})</button>`;
+  if(errCnt) tabs+=`<button type="button" class="kh-tab ${!isSingle&&gIssState.cat==='err'?'on':''}" onclick="setIssMode(-1,'err')">🔴 嚴重警訊 (${errCnt})</button>`;
+  if(warnCnt) tabs+=`<button type="button" class="kh-tab ${!isSingle&&gIssState.cat==='warn'?'on':''}" onclick="setIssMode(-1,'warn')">🟠 網址與架構 (${warnCnt})</button>`;
+  if(oppCnt) tabs+=`<button type="button" class="kh-tab ${!isSingle&&gIssState.cat==='opp'?'on':''}" onclick="setIssMode(-1,'opp')">💡 首頁GEO機會 (${oppCnt})</button>`;
+  document.getElementById('issTabs').innerHTML=tabs;
+
+  const groupsToShow=isSingle?[singleGroup]:allGroups;
+  const cards=[];
+  for(const grp of groupsToShow){
+    const r=grp.r;
+    const glUp=(r.gl||'').toUpperCase();
+    const serp=buildGoogleSerpInfo(r);
+    const rankStr=r.page>0?`P${r.page} #${r.rank}`:(r.status==='error'?'❌ 失敗':'未進榜');
+    for(const it of grp.issues){
+      if(!isSingle && gIssState.cat!=='ALL' && it.sev!==gIssState.cat) continue;
+      const sevBadge=it.sev==='err'?`<span class="rbadge rb-dn">🔴 ${escH(it.cat)}</span>`:(it.sev==='warn'?`<span class="rbadge rb-warn">🟠 ${escH(it.cat)}</span>`:`<span class="rbadge rb-geo">💡 ${escH(it.cat)}</span>`);
+      cards.push(`<div class="iss-card ${it.sev}">`+
+        `<div class="iss-hd"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${sevBadge}<b>${escH(r.q||r.k)}</b><span class="rbadge rb-muted">${escH(glUp)} · ${escH(rankStr)}</span></div><span style="font-size:11px;color:var(--muted)">${escH(r.company||r.domain||'')} · ${escH(r.recorded_at||r.date||'')}</span></div>`+
+        `<div style="font-weight:800;font-size:12.5px;margin-top:2px">${escH(it.title)}</div>`+
+        `<div style="color:var(--muted);font-size:11.5px;margin-top:2px;word-break:break-all">${escH(it.detail)}</div>`+
+        `<div class="iss-fix">🛠️ <b>建議處理：</b>${escH(it.fix)}</div>`+
+        `<div class="iss-acts">`+
+        (it.url?`<button type="button" class="btn" style="padding:3px 9px;font-size:11px;border-color:#0891b2;color:#0891b2" onclick="openExternalUrl('${escJsQ(it.url)}')">🔗 開啟該官網頁檢查</button>`:'')+
+        `<button type="button" class="btn" style="padding:3px 9px;font-size:11px" onclick="openIncognitoSerpUrl('${escJsQ(serp.url)}','${escJsQ(glUp+' '+serp.q)}')">🕶️ 無痕查 SERP</button>`+
+        `<button type="button" class="btn" style="padding:3px 9px;font-size:11px" onclick="document.getElementById('issueM').classList.remove('open');openKwHistory(${r._rawIdx},'${escH(glUp)}')">📈 看歷史與競品曲線</button>`+
+        `<button type="button" class="btn" style="padding:3px 9px;font-size:11px;border-color:#7c3aed;color:#7c3aed" onclick="document.getElementById('issueM').classList.remove('open');reRunRow(${r._rawIdx})">🔄 重錄驗證</button>`+
+        `</div></div>`);
+    }
+  }
+  document.getElementById('issList').innerHTML=cards.length?cards.join(''):`<div style="padding:20px;text-align:center;color:var(--muted)">🎉 此項目目前無任何異常或待修問題！</div>`;
+}
+document.getElementById('issCls').onclick=()=>document.getElementById('issueM').classList.remove('open');
+document.getElementById('issueM').onclick=e=>{if(e.target.id==='issueM')document.getElementById('issueM').classList.remove('open');};
+document.getElementById('issCopyBtn').onclick=()=>{
+  const allGroups=getAllLatestIssueRows();
+  const isSingle=(gIssState.rawIdx>=0 && !!gResRaw[gIssState.rawIdx]);
+  const targetGroups=isSingle?[{r:gResRaw[gIssState.rawIdx],issues:collectRowIssues(gResRaw[gIssState.rawIdx])}]:allGroups;
+  const lines=['【Ez2 無痕查看 · SEO／GEO 問題診斷與修復清單】'];
+  let no=1;
+  targetGroups.forEach(g=>{
+    const r=g.r, glUp=(r.gl||'').toUpperCase(), rk=r.page>0?`P${r.page}#${r.rank}`:'未進榜';
+    g.issues.forEach(it=>{
+      if(!isSingle && gIssState.cat!=='ALL' && it.sev!==gIssState.cat) return;
+      lines.push(`${no++}. [${it.cat}] ${r.q||r.k} (${glUp} · ${rk})`);
+      lines.push(`   - 問題：${it.title}（${it.detail}）`);
+      lines.push(`   - 建議：${it.fix}`);
+    });
+  });
+  copyToSystemClipboard(lines.join('\n'));
+  showToast(`📋 已複製 ${no-1} 項問題診斷與修復清單`);
+};
 function kwLandingHtml(r){
   const info=resolveLandingInfo(r);
   const iconsHtml=compIconsStackHtml(r,5);
@@ -1885,8 +2174,6 @@ function kwLandingHtml(r){
   if(info){
     const tip=`點擊開啟 Google 帶入的官網頁面\n${info.title?info.title+'\n':''}${info.url}`;
     h+=`<a class="kw-land" href="${escH(info.url)}" title="${escH(tip)}" onclick="event.preventDefault();event.stopPropagation();openExternalUrl('${escJsQ(info.url)}')">↪ ${escH(info.label)}</a>`;
-    const warn=diagnoseLandingUrl(r);
-    if(warn) h+=`<span class="url-warn internal-only" title="⚠️ SEO 著陸頁診斷：${escH(warn)}">⚠️</span>`;
   }
   h+=iconsHtml;
   h+='</div>';
@@ -2168,6 +2455,7 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){
     if(document.getElementById('vidM').classList.contains('open'))closeVidM();
     if(document.getElementById('editM').classList.contains('open'))document.getElementById('editM').classList.remove('open');
+    if(document.getElementById('issueM')?.classList.contains('open'))document.getElementById('issueM').classList.remove('open');
   }
 });
 document.getElementById('recDir').addEventListener('change',()=>{document.getElementById('resDir').value=document.getElementById('recDir').value.trim();});
@@ -2756,6 +3044,9 @@ function renderResults(){
         const bv=b.page>0?(b.page-1)*10+b.rank:9999;
         return (av-bv)*dir;
       }
+      if(k==='issue'){
+        return (issueSeverityScore(collectRowIssues(b))-issueSeverityScore(collectRowIssues(a)))*dir;
+      }
       if(k==='gl') return (a.gl||'').localeCompare(b.gl||'')*dir;
       if(k==='q') return (a.q||a.k||'').localeCompare(b.q||b.k||'')*dir;
       if(k==='date') return (a.recorded_at||a.date||'').localeCompare(b.recorded_at||b.date||'')*dir;
@@ -2772,7 +3063,8 @@ function renderResults(){
   const clientMode=document.getElementById('chkClientMode').checked;
   const latestAll=computeLatestWithDelta(gResRaw);
   const hiddenCnt=latestAll.filter(r=>r.client_hidden).length;
-  const warnCnt=latestAll.filter(r=>!!diagnoseLandingUrl(r)).length;
+  const issueRows=latestAll.filter(r=>collectRowIssues(r).length>0);
+  const issueRowCnt=issueRows.length;
   const curS=document.getElementById('fltStatus').value;
   document.getElementById('resKpis').innerHTML=`
     <button type="button" class="kpi-chip ${curS===''?'on':''}" onclick="setFltStatus('')"><span>${total}</span><small>筆</small></button>
@@ -2781,7 +3073,7 @@ function renderResults(){
     <button type="button" class="kpi-chip ${curS==='geo_hit'?'on':''}" onclick="setFltStatus('geo_hit')"><small>GEO</small><span>${geoHit}</span></button>
     <button type="button" class="kpi-chip ${curS==='geo_opp'?'on':''}" onclick="setFltStatus('geo_opp')"><small>AIO</small><span>${aioSeen?aioHitRate+'%':'—'}</span></button>`+
     ((!clientMode&&hiddenCnt)?`<button type="button" class="kpi-chip ${curS==='hidden'?'on':''}" style="border-color:#a78bfa" title="點擊檢視標記為 (隱) 的下期請款儲備池" onclick="setFltStatus('hidden')"><small>🟣(隱)</small><span>${hiddenCnt}</span></button>`:'')+
-    ((!clientMode&&warnCnt)?`<button type="button" class="kpi-chip ${curS==='url_warn'?'on':''}" style="border-color:#f59e0b" title="點擊檢視著陸頁網址待優化項目" onclick="setFltStatus('url_warn')"><small>⚠️網址</small><span>${warnCnt}</span></button>`:'');
+    ((!clientMode&&issueRowCnt)?`<button type="button" class="kpi-chip ${curS==='has_issue'?'on':''}" style="border-color:#f59e0b" title="點擊篩選有診斷問題的關鍵字" onclick="setFltStatus('has_issue')"><small>⚠️問題</small><span>${issueRowCnt}</span></button><button type="button" class="kpi-chip" style="border-color:#ea580c;color:#ea580c" title="點擊開啟全專案問題診斷與修復清單" onclick="openIssueModal(-1)"><span>📋 問題清單</span></button>`:'');
   const out=document.getElementById('resOut');
   if(!total){out.innerHTML='<p style="color:var(--muted);padding:16px 0">目前沒有符合條件的紀錄（請先在 Tab 3 錄製或調整篩選條件）。</p>';return;}
   const pageSize=parseInt(document.getElementById('resPageSize').value,10)||16;
@@ -2795,7 +3087,7 @@ function renderResults(){
   let bodyHtml='';
   if(vMode==='table'){
     const sMark=k=>gTblSort.k===k?(gTblSort.dir===1?' ▲':' ▼'):' ⇅';
-    bodyHtml=`<div class="res-tbl-wrap"><table class="res-tbl"><thead><tr><th>預覽</th><th>公司 / 網域</th><th class="sort" onclick="sortTbl('gl')">國別${sMark('gl')}</th><th class="sort" onclick="sortTbl('q')">關鍵字${sMark('q')}</th><th class="sort" onclick="sortTbl('rank')">SEO 名次${sMark('rank')}</th><th>GEO 版位 / 狀態</th><th class="sort" onclick="sortTbl('date')">日期時間${sMark('date')}</th><th>操作</th></tr></thead><tbody>${pageRows.map((r,i)=>{
+    bodyHtml=`<div class="res-tbl-wrap"><table class="res-tbl"><thead><tr><th>預覽</th><th>公司 / 網域</th><th class="sort" onclick="sortTbl('gl')">國別${sMark('gl')}</th><th class="sort" onclick="sortTbl('q')">關鍵字${sMark('q')}</th><th class="sort" onclick="sortTbl('rank')">SEO 名次${sMark('rank')}</th><th>GEO 版位 / 狀態</th><th class="sort internal-only" onclick="sortTbl('issue')" title="點擊依問題嚴重度與數量排序">問題診斷${sMark('issue')}</th><th class="sort" onclick="sortTbl('date')">日期時間${sMark('date')}</th><th>操作</th></tr></thead><tbody>${pageRows.map((r,i)=>{
       const thumb=(!r._missing&&(r.cover||r.full))?encodeURI(`file://${gResAbsDir}/${r.cover||r.full}`):'';
       const thumbCell=thumb?`<img class="tbl-thumb" src="${escH(thumb)}" onclick="openFullImgLightbox(window._resRows[${i}])" title="點擊放大全頁截圖" alt="">`:`<div class="tbl-nothumb">—</div>`;
       const deltaTag=rankDeltaHtml(r,false);
@@ -2813,8 +3105,9 @@ function renderResults(){
       if(r.paa_cited) geoList.push(`<span class="rbadge rb-geo">❓ PAA引用</span>`);
       if(r.has_aio && !r.aio_cited && !r.ai_cited) geoList.push(`<span class="rbadge rb-muted">有AIO未引用</span>`);
       const geoCell=geoList.length?geoList.join(' '):'<span style="color:var(--muted);font-size:11px">● 正常</span>';
+      const issCell=issueCellHtml(r);
       const hasMedia=(r.f&&!r._missing)||((r.full||r.cover)&&!r._missing);
-      return `<tr class="${r._missing?'missing-row':''}"><td>${thumbCell}</td><td><b>${escH(r.company||r.domain||'')}</b><br><small style="color:var(--muted);opacity:.78">${escH(r.domain||'')}</small></td><td><b>${escH((r.gl||'').toUpperCase())}</b>${r.city?'<br><small style="color:var(--muted)">'+escH(r.city)+'</small>':''}</td><td><div class="rc-kw-row"><b class="kw-link" title="點擊查看此關鍵字所有歷史紀錄" onclick="openKwHistory(${r._rawIdx},'${escH((r.gl||'').toUpperCase())}')">${escH(r.q||r.k)}</b><span class="rc-kw-chips">${kwGlChipsHtml(r)}</span></div>${kwLandingHtml(r)}</td><td style="white-space:nowrap">${rankCell}</td><td>${geoCell}</td><td class="tbl-dt">${escH(r.recorded_at||r.date||'')}</td><td><div class="tbl-acts">${r.f&&!r._missing?`<button type="button" class="tbl-btn" title="播放 MP4" onclick="openVideoModal(window._resRows[${i}])">▶</button>`:''}${(r.full||r.cover)&&!r._missing?`<button type="button" class="tbl-btn" title="放大全頁截圖" onclick="openFullImgLightbox(window._resRows[${i}])">🔍</button>`:''}${hasMedia?'<span class="tbl-sep internal-only"></span>':''}<button type="button" class="tbl-btn internal-only ${r.client_hidden?'hid-on':''}" title="${r.client_hidden?'目前已設為 (隱) 暫緩請款，點擊恢復列入客戶版':'設為 (隱) 暫緩請款（對內保留影片、對客戶匯出自動隱藏）'}" onclick="toggleClientHidden(${r._rawIdx})">${r.client_hidden?'🟣':'👁️'}</button><button type="button" class="tbl-btn internal-only" title="重錄此筆" onclick="reRunRow(${r._rawIdx})">🔄</button><button type="button" class="tbl-btn internal-only" title="編輯紀錄" onclick="openEditModal(${r._rawIdx})">✏️</button><button type="button" class="tbl-btn del internal-only" title="刪除紀錄" onclick="delResRow(${r._rawIdx})">🗑</button></div></td></tr>`;
+      return `<tr class="${r._missing?'missing-row':''}"><td>${thumbCell}</td><td><b>${escH(r.company||r.domain||'')}</b><br><small style="color:var(--muted);opacity:.78">${escH(r.domain||'')}</small></td><td><b>${escH((r.gl||'').toUpperCase())}</b>${r.city?'<br><small style="color:var(--muted)">'+escH(r.city)+'</small>':''}</td><td><div class="rc-kw-row"><b class="kw-link" title="點擊查看此關鍵字所有歷史紀錄" onclick="openKwHistory(${r._rawIdx},'${escH((r.gl||'').toUpperCase())}')">${escH(r.q||r.k)}</b><span class="rc-kw-chips">${kwGlChipsHtml(r)}</span></div>${kwLandingHtml(r)}</td><td style="white-space:nowrap">${rankCell}</td><td>${geoCell}</td><td class="internal-only" style="white-space:nowrap">${issCell}</td><td class="tbl-dt">${escH(r.recorded_at||r.date||'')}</td><td><div class="tbl-acts">${r.f&&!r._missing?`<button type="button" class="tbl-btn" title="播放 MP4" onclick="openVideoModal(window._resRows[${i}])">▶</button>`:''}${(r.full||r.cover)&&!r._missing?`<button type="button" class="tbl-btn" title="放大全頁截圖" onclick="openFullImgLightbox(window._resRows[${i}])">🔍</button>`:''}${hasMedia?'<span class="tbl-sep internal-only"></span>':''}<button type="button" class="tbl-btn internal-only ${r.client_hidden?'hid-on':''}" title="${r.client_hidden?'目前已設為 (隱) 暫緩請款，點擊恢復列入客戶版':'設為 (隱) 暫緩請款（對內保留影片、對客戶匯出自動隱藏）'}" onclick="toggleClientHidden(${r._rawIdx})">${r.client_hidden?'🟣':'👁️'}</button><button type="button" class="tbl-btn internal-only" title="重錄此筆" onclick="reRunRow(${r._rawIdx})">🔄</button><button type="button" class="tbl-btn internal-only" title="編輯紀錄" onclick="openEditModal(${r._rawIdx})">✏️</button><button type="button" class="tbl-btn del internal-only" title="刪除紀錄" onclick="delResRow(${r._rawIdx})">🗑</button></div></td></tr>`;
     }).join('')}</tbody></table></div>`;
   }else{
     const cls=vMode==='grid8'?'g8':(vMode==='grid4'?'g4':(vMode==='grid2'?'g2':(vMode==='rows'?'hlist':'rwd')));
@@ -2850,6 +3143,7 @@ function renderResults(){
         if(r.featured_snippet) hBadges.push(`<span class="rbadge rb-geo">💡 精選摘要</span>`);
         if(r.paa_cited) hBadges.push(`<span class="rbadge rb-geo">❓ PAA引用</span>`);
         if(r.has_aio&&!r.aio_cited&&!r.ai_cited) hBadges.push(`<span class="rbadge rb-muted">有AIO未引用</span>`);
+        if(!clientMode && collectRowIssues(r).length) hBadges.push(issueCellHtml(r));
         return `<div class="rcard ${r._missing?'missing':''} ${isUnranked?'unranked':''}">${mediaHtml}<div class="rcard-bd"><div class="rc-info"><div class="rc-kw-row"><div class="rc-kw kw-link" title="點擊查看此關鍵字所有歷史紀錄" onclick="openKwHistory(${r._rawIdx},'${escH(gl)}')">${escH(kw)} <span style="font-size:11px;font-weight:600;color:var(--muted)">(${escH(gl)}${r.city?' · '+escH(r.city):''})</span></div><span class="rc-kw-chips">${kwGlChipsHtml(r)}</span></div>${kwLandingHtml(r)}<div class="rc-hbadges">${hBadges.join('')}</div><div class="rc-meta">${escH(r.company||r.domain||'')} (${escH(r.domain||'')}) · ${escH(r.recorded_at||r.date||'')} ${r.mp4_kb?'· '+r.mp4_kb+'KB':''}</div></div>${actsHtml}</div></div>`;
       }
       return `<div class="rcard ${r._missing?'missing':''} ${isUnranked?'unranked':''}">${mediaHtml}<div class="rcard-bd"><div class="rc-kw-row"><div class="rc-kw kw-link" title="點擊查看「${escH(kw)}」所有歷史紀錄" onclick="openKwHistory(${r._rawIdx},'${escH(gl)}')">${escH(kw)}</div><span class="rc-kw-chips">${kwGlChipsHtml(r)}</span></div>${kwLandingHtml(r)}<div class="rc-meta" title="${escH((r.company||r.domain||'')+' · '+(r.recorded_at||r.date||'')+(r.mp4_kb?' · '+r.mp4_kb+'KB':''))}">${escH(r.company||r.domain||'')} · ${escH(shortDt)}</div>${actsHtml}</div></div>`;

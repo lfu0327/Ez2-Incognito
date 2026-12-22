@@ -1815,7 +1815,7 @@ fn handle_http_client(mut stream: TcpStream) {
             unsafe { ez2_get_perm_flags(&mut ax, &mut sc, &mut ch, &mut ff) };
             let running = REC_RUNNING.load(Ordering::Acquire);
             let out = format!(
-                "{{\"ok\":true,\"version\":\"2.9.32\",\"ax\":{},\"screen\":{},\"chrome\":{},\"ffmpeg\":{},\"running\":{}}}",
+                "{{\"ok\":true,\"version\":\"2.9.33\",\"ax\":{},\"screen\":{},\"chrome\":{},\"ffmpeg\":{},\"running\":{}}}",
                 ax != 0, sc != 0, ch != 0, ff != 0, running
             );
             send_http(stream, "200 OK", "application/json", &out);

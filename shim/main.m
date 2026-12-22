@@ -333,7 +333,7 @@ void ez2_show_incognito_red_box(int seconds) {
                                               styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
-    [w setTitle:@"Ez2 無痕查看 · v2.9.32"];
+    [w setTitle:@"Ez2 無痕查看 · v2.9.33"];
     [w setContentMinSize:NSMakeSize(520, 175)];
     [w center];
     [w setDelegate:self];
@@ -784,7 +784,7 @@ void ez2_show_incognito_red_box(int seconds) {
                     [ud synchronize];
                 }
             }
-            NSString *curVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"2.9.32";
+            NSString *curVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"2.9.33";
             NSString *lastVer = [ud stringForKey:@"lastSeenVersion"];
             BOOL isNewer = (lastVer != nil) && ([curVer compare:lastVer options:NSNumericSearch] == NSOrderedDescending);
             BOOL expand = (!authorized) || isNewer;
