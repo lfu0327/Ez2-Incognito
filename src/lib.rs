@@ -54,6 +54,153 @@ const DEFAULT_REC_ROOT: &str = "~/Desktop/hisstw";
 const DEFAULT_OUT_DIR: &str = "~/Desktop/hisstw/recordings";
 const BACKUP_KEEP: usize = 300;
 const SCHEMA_VERSION: u32 = 2;
+const APP_VERSION: &str = "2.9.34";
+const MIN_FREE_DISK_GB: f64 = 2.0;
+const DEFAULT_DAILY_CAP: usize = 200;
+
+// v2.9.34 P1-8: domain matching by hostname. Injected in front of every SERP script;
+// expects a `dom` variable (normalized domain, no www). Also used by tests/ (node).
+// HOST_JS_BEGIN
+const HOST_JS: &str = r#"const ez2G=/(^|\.)google\.[a-z.]+$/;const ez2Host=u=>{try{let x=new URL(u,location.href);if(ez2G.test(x.hostname)&&x.pathname==='/url'){const t=x.searchParams.get('q')||x.searchParams.get('url');if(t)x=new URL(t);}return x.hostname.toLowerCase().replace(/^www\./,'');}catch(e){return '';}};const ez2Is=h=>!!h&&!!dom&&(h===dom||h.endsWith('.'+dom));const ez2Cite=t=>{const m=String(t||'').toLowerCase().trim().match(/^(?:https?:\/\/)?([a-z0-9.-]+)/);return m?m[1].replace(/^www\./,''):'';};const ez2Self=(href,cite)=>{const h=ez2Host(href);if(h&&!ez2G.test(h))return ez2Is(h);return ez2Is(ez2Cite(cite));};"#;
+// HOST_JS_END
+
+/// "https://www.Example.com/en/" -> "example.com"; keeps only [a-z0-9.-].
+fn normalize_domain(raw: &str) -> String {
+    let t = raw.trim().to_lowercase();
+    let t = t.trim_start_matches("https://").trim_start_matches("http://");
+    let t = t.trim_start_matches("www.");
+    let host = t.split(|c| c == '/' || c == '?' || c == '#' || c == ':').next().unwrap_or("");
+    host.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect()
+}
+
+/// v2.9.34 P2-11: Google interface language for a country.
+/// mode "legacy" = old behaviour (tw zh-TW, jp ja, everything else en);
+/// mode "manual" = use `manual` if it looks like a language code; otherwise auto.
+fn hl_for_gl(gl: &str, mode: &str, manual: &str) -> String {
+    let m = manual.trim();
+    if mode == "manual"
+        && !m.is_empty()
+        && m.len() <= 8
+        && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return m.to_string();
+    }
+    if mode == "legacy" {
+        return match gl {
+            "tw" => "zh-TW",
+            "jp" => "ja",
+            _ => "en",
+        }
+        .to_string();
+    }
+    match gl {
+        "tw" => "zh-TW",
+        "jp" => "ja",
+        "de" => "de",
+        "fr" => "fr",
+        "es" => "es",
+        "it" => "it",
+        "nl" => "nl",
+        "hk" => "zh-HK",
+        "kr" => "ko",
+        "br" => "pt-BR",
+        _ => "en",
+    }
+    .to_string()
+}
+
+/// v2.9.34 P2-14a: SHA-256 via macOS `shasum -a 256`; empty string if unavailable.
+fn sha256_file(path: &std::path::Path) -> String {
+    if !path.exists() {
+        return String::new();
+    }
+    Command::new("/usr/bin/shasum")
+        .args(["-a", "256", path.to_str().unwrap_or("")])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.split_whitespace().next().map(|h| h.to_string()))
+        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or_default()
+}
+
+/// v2.9.34 P1-9: country of the exit IP, through the same proxy Chrome uses.
+fn egress_country(proxy: &str) -> String {
+    let mut args: Vec<String> = vec!["-s".into(), "-m".into(), "8".into()];
+    if !proxy.is_empty() {
+        args.push("--proxy".into());
+        args.push(proxy.to_string());
+    }
+    args.push("https://www.cloudflare.com/cdn-cgi/trace".into());
+    let out = Command::new("/usr/bin/curl").args(&args).output();
+    if let Ok(o) = out {
+        let txt = String::from_utf8_lossy(&o.stdout);
+        for line in txt.lines() {
+            if let Some(v) = line.strip_prefix("loc=") {
+                let v = v.trim().to_uppercase();
+                if v.len() == 2 && v.chars().all(|c| c.is_ascii_uppercase()) {
+                    return v;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn gl_matches_country(gl: &str, cc: &str) -> bool {
+    let g = if gl == "uk" { "gb" } else { gl };
+    g.eq_ignore_ascii_case(cc)
+}
+
+/// v2.9.34 P3-17: free space (GB) on the volume holding `path`, via `df -k`.
+fn free_disk_gb(path: &std::path::Path) -> Option<f64> {
+    let o = Command::new("/bin/df").args(["-k", path.to_str()?]).output().ok()?;
+    let txt = String::from_utf8_lossy(&o.stdout);
+    let line = txt.lines().nth(1)?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    let avail_kb: f64 = cols.get(3)?.parse().ok()?;
+    Some(avail_kb / 1024.0 / 1024.0)
+}
+
+/// Count today's finished/failed rows in index.json (for the daily cap).
+fn count_runs_today(out_dir: &PathBuf, today: &str) -> usize {
+    let txt = fs::read_to_string(out_dir.join("index.json")).unwrap_or_default();
+    let date_pat = format!("\"date\":\"{}\"", today);
+    txt.lines()
+        .filter(|l| l.contains(&date_pat) && !l.contains("\"status\":\"pending\""))
+        .count()
+}
+
+/// Insert extra JSON members (`"a":1,"b":"x"`) before the closing brace of an object string.
+fn add_json_fields(entry: &str, extra: &str) -> String {
+    if extra.is_empty() {
+        return entry.to_string();
+    }
+    match entry.rfind('}') {
+        Some(i) => format!("{},{}{}", &entry[..i], extra, &entry[i..]),
+        None => entry.to_string(),
+    }
+}
+
+/// Per-batch values recorded with every row.
+struct RecOpts {
+    hl: String,
+    egress: String,
+    overlay: bool,
+}
+
+impl RecOpts {
+    fn meta_json(&self) -> String {
+        format!(
+            "\"schema_version\":{},\"app_version\":\"{}\",\"hl\":\"{}\",\"egress_country\":\"{}\"",
+            SCHEMA_VERSION,
+            APP_VERSION,
+            json_escape(&self.hl),
+            json_escape(&self.egress)
+        )
+    }
+}
 
 fn home_dir() -> String {
     std::env::var("HOME").unwrap_or_default()
@@ -341,11 +488,18 @@ extern "C" {
     fn ez2_get_perm_flags(ax: *mut i32, sc: *mut i32, ch: *mut i32, ff: *mut i32);
 }
 
+/// v2.9.34 P3-17: persistent log in ~/Library/Logs (was /tmp).
+fn rec_log_path() -> PathBuf {
+    let dir = PathBuf::from(home_dir()).join("Library/Logs");
+    let _ = fs::create_dir_all(&dir);
+    dir.join("Ez2Incognito.log")
+}
+
 fn log_rec(msg: &str) {
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("/tmp/ez2-incognito-rec.log")
+        .open(rec_log_path())
     {
         let _ = writeln!(f, "{}", msg);
     }
@@ -431,6 +585,7 @@ struct Params {
     gl: String,
     hl: String,
     rec: bool,
+    dom: String,
     _delay_ms: u64,
 }
 
@@ -463,9 +618,13 @@ fn validate_url(raw: &str) -> Result<Params, &'static str> {
     }
 
     let hl = params.get("hl").cloned().unwrap_or_else(|| "zh-TW".to_string());
-    if !matches!(hl.as_str(), "zh-TW" | "en" | "ja" | "de") {
+    if !matches!(
+        hl.as_str(),
+        "zh-TW" | "zh-HK" | "en" | "ja" | "de" | "fr" | "es" | "it" | "nl" | "ko" | "pt-BR"
+    ) {
         return Err("invalid hl");
     }
+    let dom = normalize_domain(params.get("dom").map(String::as_str).unwrap_or(""));
 
     let rec = params.get("rec").map(String::as_str).unwrap_or("1") != "0";
     let delay_secs: u64 = params
@@ -480,6 +639,7 @@ fn validate_url(raw: &str) -> Result<Params, &'static str> {
         gl,
         hl,
         rec,
+        dom,
         _delay_ms: delay_secs,
     })
 }
@@ -563,12 +723,15 @@ fn handle_url_inner(raw: &str) {
 
     if !cfg.rec {
         let start = (cfg.p - 1) * 10;
+        // v2.9.34 P2-12: highlight the domain passed in `dom` (no hard-coded client).
+        let frag = if cfg.dom.is_empty() { String::new() } else { format!("#:~:text={}", cfg.dom) };
         let url = format!(
-            "https://www.google.com/search?q={}&gl={}&hl={}&pws=0&start={}#:~:text=hisstw.com",
+            "https://www.google.com/search?q={}&gl={}&hl={}&pws=0&start={}{}",
             percent_encode(&cfg.q),
             cfg.gl,
             cfg.hl,
-            start
+            start,
+            frag
         );
         let _ = Command::new("/usr/bin/open")
             .args(["-na", "Google Chrome", "--args", "--incognito", &url])
@@ -907,6 +1070,20 @@ fn base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
+/// Integer member `"key":123` from a flat JSON string; 0 if absent.
+fn json_num(val: &str, key: &str) -> i64 {
+    let pat = format!("\"{}\":", key);
+    val.find(&pat)
+        .and_then(|i| {
+            let sub = &val[i + pat.len()..];
+            let end = sub
+                .find(|c: char| !c.is_ascii_digit() && c != '-')
+                .unwrap_or(sub.len());
+            sub[..end].parse().ok()
+        })
+        .unwrap_or(0)
+}
+
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -989,6 +1166,9 @@ fn build_uule(city_code: &str) -> Option<String> {
         "kl" | "kuala lumpur" => "Kuala Lumpur,Federal Territory of Kuala Lumpur,Malaysia",
         "penang" => "George Town,Penang,Malaysia",
         "johor" | "johor bahru" => "Johor Bahru,Johor,Malaysia",
+        "mumbai" => "Mumbai,Maharashtra,India",
+        "delhi" | "new delhi" => "New Delhi,Delhi,India",
+        "bangalore" | "bengaluru" => "Bengaluru,Karnataka,India",
         _ => trimmed,
     };
     const LEN_MAP: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -1174,6 +1354,7 @@ fn record_one_keyword(
     only_found: bool,
     out_dir: &PathBuf,
     idx_label: &str,
+    opts: &RecOpts,
 ) -> Result<(), String> {
     let mut home_url = format!("https://www.google.com/?gl={}&hl={}&pws=0", gl, hl);
     if let Some(u) = uule {
@@ -1312,7 +1493,10 @@ fn record_one_keyword(
         thread::sleep(Duration::from_millis(250));
     }
 
-    let dom_escaped = domain.replace('\'', "").to_lowercase();
+    // v2.9.34 P1-8: normalized host (no scheme/www/path); matching is done by HOST_JS.
+    let dom_escaped = normalize_domain(domain);
+    let mut abs_offset: u32 = 0;
+    let mut found_abs: u32 = 0;
     let mut found_page: Option<u32> = None;
     let mut found_rank: Option<u32> = None;
     let mut found_url = String::new();
@@ -1345,8 +1529,9 @@ fn record_one_keyword(
 
         if page == 1 {
             let geo_js = format!(
-                "(()=>{{const dom='{}';const rso=document.querySelector('#rso');let hasAio=false,aioCited=false,aioRank=0,fsCited=false,paaCited=false,geoUrl='';const markGeo=(el,txt)=>{{if(!el||el.dataset.ez2Geo)return;el.dataset.ez2Geo='1';el.style.outline='5px solid #7c3aed';el.style.outlineOffset='5px';el.style.boxShadow='0 0 0 9px rgba(6,182,212,0.32)';el.style.borderRadius='10px';const b=document.createElement('div');b.textContent=txt;b.style.cssText='display:inline-block;margin-bottom:6px;padding:3px 10px;border-radius:6px;background:linear-gradient(90deg,#7c3aed,#0891b2);color:#fff;font:700 12.5px/1.4 system-ui,sans-serif';el.prepend(b);}};const aioEl=document.querySelector('.M8OgIe,[data-attrid=\"wa:/description\"],div[data-mcpr],.YzCcne');if(aioEl){{hasAio=true;}}const preLinks=[...document.querySelectorAll('a[href]')].filter(a=>!a.closest('[data-text-ad]')&&(!rso||(a.compareDocumentPosition(rso)&Node.DOCUMENT_POSITION_FOLLOWING)));if(preLinks.length>0){{const txtTop=(document.querySelector('#rcnt')?.innerText||'').slice(0,1200);if(/AI Overview|AI 摘要/i.test(txtTop))hasAio=true;let idx=0;for(const a of preLinks){{if((a.href||'').startsWith('http'))idx++;const hit=(a.href||'').toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom);if(hit){{aioCited=true;if(!aioRank)aioRank=idx||1;if(!geoUrl&&(a.href||'').startsWith('http'))geoUrl=a.href;markGeo(a.closest('div[data-hveid],.M8OgIe,div[data-mcpr],.YzCcne')||a,'🤖 GEO AI 摘要第 '+aioRank+' 引用');break;}}}}}}const fsEl=document.querySelector('.xpdopen,[data-attrid=\"wa:/description\"],block-component');if(fsEl){{const hitA=[...fsEl.querySelectorAll('a[href]')].find(a=>(a.href||'').toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom));if(hitA){{fsCited=true;if(!geoUrl&&(hitA.href||'').startsWith('http'))geoUrl=hitA.href;markGeo(fsEl,'💡 GEO 精選摘要 (第0位)');}}}}const paas=[...document.querySelectorAll('.related-question-pair')];for(const p of paas){{const hitA=[...p.querySelectorAll('a[href]')].find(a=>(a.href||'').toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom));if(hitA){{paaCited=true;if(!geoUrl&&(hitA.href||'').startsWith('http'))geoUrl=hitA.href;markGeo(p,'❓ GEO PAA 相關問題引用');break;}}}}return JSON.stringify({{has_aio:hasAio,aio_cited:aioCited,aio_cite_rank:aioRank,featured_snippet:fsCited,paa_cited:paaCited,geo_url:geoUrl}});}})()",
-                dom_escaped
+                "(()=>{{const dom='{}';{}const rso=document.querySelector('#rso');let hasAio=false,aioCited=false,aioRank=0,fsCited=false,paaCited=false,geoUrl='';const markGeo=(el,txt)=>{{if(!el||el.dataset.ez2Geo)return;el.dataset.ez2Geo='1';el.style.outline='5px solid #7c3aed';el.style.outlineOffset='5px';el.style.boxShadow='0 0 0 9px rgba(6,182,212,0.32)';el.style.borderRadius='10px';const b=document.createElement('div');b.textContent=txt;b.style.cssText='display:inline-block;margin-bottom:6px;padding:3px 10px;border-radius:6px;background:linear-gradient(90deg,#7c3aed,#0891b2);color:#fff;font:700 12.5px/1.4 system-ui,sans-serif';el.prepend(b);}};const aioRe=/AI Overview|AI 摘要|AI 總覽|AI による概要|Übersicht mit KI|Aperçu IA|Panoramica IA|Vista creada con IA|AI-overzicht/i;if(document.querySelector('.M8OgIe,div[data-mcpr],.YzCcne'))hasAio=true;const txtTop=(document.querySelector('#rcnt')?.innerText||'').slice(0,1200);if(aioRe.test(txtTop))hasAio=true;const aioBox=[...document.querySelectorAll('.M8OgIe,div[data-mcpr],.YzCcne,[data-attrid=\"wa:/description\"]')].find(el=>aioRe.test((el.innerText||'').slice(0,400)));if(aioBox){{hasAio=true;let idx=0;for(const a of aioBox.querySelectorAll('a[href]')){{if(!(a.href||'').startsWith('http')||a.closest('[data-text-ad]'))continue;idx++;if(ez2Self(a.href,'')){{aioCited=true;aioRank=idx;geoUrl=a.href;markGeo(a.closest('div[data-hveid]')||a,'🤖 GEO AI 摘要第 '+aioRank+' 引用');break;}}}}}}const fsEl=document.querySelector('.xpdopen,[data-attrid=\"wa:/description\"],block-component');if(fsEl){{const hitA=[...fsEl.querySelectorAll('a[href]')].find(a=>ez2Self(a.href||'',''));if(hitA){{fsCited=true;if(!geoUrl&&(hitA.href||'').startsWith('http'))geoUrl=hitA.href;markGeo(fsEl,'💡 GEO 精選摘要 (第0位)');}}}}const paas=[...document.querySelectorAll('.related-question-pair')];for(const p of paas){{const hitA=[...p.querySelectorAll('a[href]')].find(a=>ez2Self(a.href||'',''));if(hitA){{paaCited=true;if(!geoUrl&&(hitA.href||'').startsWith('http'))geoUrl=hitA.href;markGeo(p,'❓ GEO PAA 相關問題引用');break;}}}}return JSON.stringify({{has_aio:hasAio,aio_cited:aioCited,aio_cite_rank:aioRank,featured_snippet:fsCited,paa_cited:paaCited,geo_url:geoUrl}});}})()",
+                dom_escaped,
+                HOST_JS
             );
             if let Some(r) = cdp.eval_js(&geo_js) {
                 if let Some(val) = json_extract_value_str(&r) {
@@ -1362,8 +1547,9 @@ fn record_one_keyword(
         }
 
         let find_js = format!(
-            "(()=>{{const dom='{}';const hs=[...document.querySelectorAll('#rso h3, #search h3')];const seen=new Set(),tops=[];let rank=0,hit=null;for(const h of hs){{const a=h.closest('a')||h.querySelector('a');if(!a)continue;const href=a.href||'';if(!href.startsWith('http'))continue;if(a.closest('[data-text-ad]'))continue;const card=a.closest('div.g, div.MjjYud, div[data-hveid]')||a;if(seen.has(card))continue;seen.add(card);rank++;const cite=(card.querySelector('cite')?.innerText||'');const isSelf=href.toLowerCase().includes(dom)||cite.toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom);if(!isSelf&&tops.length<8){{let host='';try{{host=new URL(href).hostname.replace(/^www\\./,'');}}catch(e){{}}if(host)tops.push('#'+rank+' '+host);}}if(isSelf&&!hit){{hit={{card,rank,href,title:(h.innerText||'').trim()}};}}}}if(hit){{hit.card.scrollIntoView({{block:'center',behavior:'instant'}});const r=hit.card.getBoundingClientRect();const topOff=window.outerHeight-window.innerHeight;return JSON.stringify({{found:true,rank:hit.rank,x:Math.round(window.screenX+r.left),y:Math.round(window.screenY+topOff+r.top),w:Math.round(r.width),h:Math.round(r.height),url:hit.href,title:hit.title,tops:tops.join(' · ')}});}}return JSON.stringify({{found:false,total:rank,tops:tops.join(' · ')}});}})()",
-            dom_escaped
+            "(()=>{{const dom='{}';{}const hs=[...document.querySelectorAll('#rso h3, #search h3')];const seen=new Set(),tops=[];let rank=0,hit=null;for(const h of hs){{const a=h.closest('a')||h.querySelector('a');if(!a)continue;const href=a.href||'';if(!href.startsWith('http'))continue;if(a.closest('[data-text-ad]'))continue;const card=a.closest('div.g, div.MjjYud, div[data-hveid]')||a;if(seen.has(card))continue;seen.add(card);rank++;const cite=(card.querySelector('cite')?.innerText||'');const isSelf=ez2Self(href,cite);if(!isSelf&&tops.length<8){{let host='';try{{host=new URL(href).hostname.replace(/^www\\./,'');}}catch(e){{}}if(host)tops.push('#'+rank+' '+host);}}if(isSelf&&!hit){{hit={{card,rank,href,title:(h.innerText||'').trim()}};}}}}if(hit){{hit.card.scrollIntoView({{block:'center',behavior:'instant'}});const r=hit.card.getBoundingClientRect();const topOff=window.outerHeight-window.innerHeight;return JSON.stringify({{found:true,rank:hit.rank,x:Math.round(window.screenX+r.left),y:Math.round(window.screenY+topOff+r.top),w:Math.round(r.width),h:Math.round(r.height),url:hit.href,title:hit.title,tops:tops.join(' · ')}});}}return JSON.stringify({{found:false,total:rank,tops:tops.join(' · ')}});}})()",
+            dom_escaped,
+            HOST_JS
         );
 
         if let Some(resp) = cdp.eval_js(&find_js) {
@@ -1392,6 +1578,7 @@ fn record_one_keyword(
                     let rh = extract_num("h").clamp(70, 260);
                     found_page = Some(page);
                     found_rank = Some(rank);
+                    found_abs = abs_offset + rank;
                     found_url = extract_json_field_str(&val, "url");
                     found_title = extract_json_field_str(&val, "title");
 
@@ -1401,8 +1588,9 @@ fn record_one_keyword(
                     send_status(&format!("{} 找到標的物：{}，畫紅框錄影中…", idx_label, lbl));
                     // Inject DOM red box + badge on matched card FIRST so cover .jpg, .mp4, and -full.jpg all show it cleanly
                     let mark_js = format!(
-                        "(()=>{{const dom='{}';const hs=[...document.querySelectorAll('#rso h3,#search h3')];let target=null;for(const h of hs){{const a=h.closest('a')||h.querySelector('a');if(!a||a.closest('[data-text-ad]'))continue;const card=a.closest('div.g,div.MjjYud,div[data-hveid]')||a;const cite=(card.querySelector('cite')?.innerText||'');if((a.href||'').toLowerCase().includes(dom)||cite.toLowerCase().includes(dom)||(a.innerText||'').toLowerCase().includes(dom)){{target=card;break;}}}}if(!target)return 'NONE';target.style.outline='6px solid #ef4444';target.style.outlineOffset='6px';target.style.borderRadius='10px';target.style.position='relative';const b=document.createElement('div');b.textContent='{}';b.style.cssText='display:inline-block;margin-bottom:6px;padding:3px 10px;border-radius:6px;background:#ef4444;color:#fff;font:700 13px/1.4 system-ui,sans-serif';target.prepend(b);return 'OK';}})()",
+                        "(()=>{{const dom='{}';{}const hs=[...document.querySelectorAll('#rso h3,#search h3')];let target=null;for(const h of hs){{const a=h.closest('a')||h.querySelector('a');if(!a||a.closest('[data-text-ad]'))continue;const card=a.closest('div.g,div.MjjYud,div[data-hveid]')||a;const cite=(card.querySelector('cite')?.innerText||'');if(ez2Self(a.href||'',cite)){{target=card;break;}}}}if(!target)return 'NONE';target.style.outline='6px solid #ef4444';target.style.outlineOffset='6px';target.style.borderRadius='10px';target.style.position='relative';const b=document.createElement('div');b.textContent='{}';b.style.cssText='display:inline-block;margin-bottom:6px;padding:3px 10px;border-radius:6px;background:#ef4444;color:#fff;font:700 13px/1.4 system-ui,sans-serif';target.prepend(b);return 'OK';}})()",
                         dom_escaped,
+                        HOST_JS,
                         lbl.replace('\'', "")
                     );
                     let _ = cdp.eval_js(&mark_js);
@@ -1441,6 +1629,21 @@ fn record_one_keyword(
                     full_webp_bytes = cdp.capture_webp(true);
                     thread::sleep(Duration::from_millis(700));
                     break;
+                } else {
+                    let tot = json_num(&val, "total").max(0) as u32;
+                    // v2.9.34 P3-15: page 1 with zero organic result cards and no CAPTCHA
+                    // means our selectors no longer match Google's layout: stop, don't
+                    // record a false "not ranked".
+                    if page == 1 && tot == 0 && !(geo.aio_cited || geo.featured_snippet || geo.paa_cited) {
+                        let pf = format!("{}-{}-{}-parsefail.webp", slugify(q), gl, now_parts().0);
+                        if let Some(bytes) = cdp.capture_webp(false) {
+                            let _ = fs::write(out_dir.join(&pf), bytes);
+                        }
+                        stop_screencapture(&mut sc);
+                        let _ = fs::remove_file(&tmp_mp4);
+                        return Err(format!("SERP_PARSE:{}", pf));
+                    }
+                    abs_offset += tot;
                 }
             }
         }
@@ -1493,25 +1696,62 @@ fn record_one_keyword(
             .copied();
         if let Some(ff) = ffmpeg_bin {
             send_status(&format!("{} 壓縮 MP4 影片中…", idx_label));
-            let ok = Command::new(ff)
-                .args([
-                    "-y",
-                    "-i", tmp_mp4.to_str().unwrap_or(""),
-                    "-c:v", "libx264",
-                    "-preset", "fast",
-                    "-crf", "28",
-                    "-vf", "scale=1280:-2",
-                    "-pix_fmt", "yuv420p",
-                    "-movflags", "+faststart",
-                    "-an",
-                    final_mp4.to_str().unwrap_or(""),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok && final_mp4.exists() {
+            let run_ff = |vf: &str| -> bool {
+                Command::new(ff)
+                    .args([
+                        "-y",
+                        "-i", tmp_mp4.to_str().unwrap_or(""),
+                        "-c:v", "libx264",
+                        "-preset", "fast",
+                        "-crf", "28",
+                        "-vf", vf,
+                        "-pix_fmt", "yuv420p",
+                        "-movflags", "+faststart",
+                        "-an",
+                        final_mp4.to_str().unwrap_or(""),
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+                    && final_mp4.exists()
+            };
+            // v2.9.34 P2-14c: optional burned-in caption (off by default). Falls back to
+            // the plain encode if the font or ffmpeg's drawtext filter is unavailable.
+            let mut ok = false;
+            if opts.overlay {
+                let font = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf";
+                let tf = std::env::temp_dir().join(format!("ez2-overlay-{}.txt", std::process::id()));
+                let caption = format!(
+                    "Ez2 | {} | gl={} hl={} | {} | IP {}",
+                    q,
+                    gl.to_uppercase(),
+                    opts.hl,
+                    recorded_at,
+                    if opts.egress.is_empty() { "?" } else { opts.egress.as_str() }
+                );
+                let tf_s = tf.to_str().unwrap_or("").to_string();
+                if std::path::Path::new(font).exists()
+                    && !tf_s.contains('\'')
+                    && !tf_s.contains(':')
+                    && fs::write(&tf, caption).is_ok()
+                {
+                    let vf = format!(
+                        "scale=1280:-2,drawtext=textfile='{}':fontfile='{}':fontsize=20:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=8:x=w-tw-16:y=16",
+                        tf_s, font
+                    );
+                    ok = run_ff(&vf);
+                    if !ok {
+                        log_rec("  overlay encode failed, retrying without caption");
+                    }
+                }
+                let _ = fs::remove_file(&tf);
+            }
+            if !ok {
+                ok = run_ff("scale=1280:-2");
+            }
+            if ok {
                 let _ = fs::remove_file(&tmp_mp4);
             } else {
                 let _ = fs::rename(&tmp_mp4, &final_mp4);
@@ -1576,6 +1816,16 @@ fn record_one_keyword(
             any_geo,
             mp4_kb
         );
+        let sha = format!(
+            "\"sha256\":{{\"mp4\":\"{}\",\"cover\":\"{}\",\"full\":\"{}\"}}",
+            sha256_file(&final_mp4),
+            sha256_file(&final_webp),
+            sha256_file(&out_dir.join(&full_name))
+        );
+        let entry = add_json_fields(
+            &entry,
+            &format!("{},\"abs_rank\":{},{}", opts.meta_json(), if save_page > 0 { found_abs } else { 0 }, sha),
+        );
         upsert_task_json(out_dir, q, gl, domain, &entry);
         send_status(&format!(
             "{} ✅ {}{}｜已存 {}.mp4 ({}KB) + 首圖.webp + 全頁-full.webp",
@@ -1600,6 +1850,7 @@ fn record_one_keyword(
             max_pages,
             geo.has_aio
         );
+        let entry = add_json_fields(&entry, &format!("{},\"abs_rank\":0", opts.meta_json()));
         upsert_task_json(out_dir, q, gl, domain, &entry);
         send_status(&format!("{} 前 {} 頁未找到 {}（已標記完成並略過存檔）", idx_label, max_pages, domain));
     } else {
@@ -1626,6 +1877,14 @@ fn record_one_keyword(
             geo.has_aio,
             mp4_kb
         );
+        let entry = add_json_fields(
+            &entry,
+            &format!(
+                "{},\"abs_rank\":0,\"sha256\":{{\"mp4\":\"{}\"}}",
+                opts.meta_json(),
+                sha256_file(&final_mp4)
+            ),
+        );
         upsert_task_json(out_dir, q, gl, domain, &entry);
         send_status(&format!("{} 前 {} 頁未找到 {}｜已存 {}.mp4", idx_label, max_pages, domain, base));
     }
@@ -1641,21 +1900,9 @@ fn auto_record_inner(query_str: &str) {
         .filter(|s| !s.is_empty())
         .collect();
     let company = params.get("company").cloned().unwrap_or_default().trim().to_string();
-    let raw_domain = params
-        .get("domain")
-        .cloned()
-        .unwrap_or_else(|| "hisstw.com".to_string())
-        .trim()
-        .to_string();
-    let domain = raw_domain
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches("www.")
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    // v2.9.34 P2-12: no hard-coded default client domain.
+    let raw_domain = params.get("domain").cloned().unwrap_or_default();
+    let domain = normalize_domain(&raw_domain);
     let default_gl = params.get("gl").cloned().unwrap_or_else(|| "au".to_string());
     let max_pages: u32 = params
         .get("maxPages")
@@ -1667,17 +1914,26 @@ fn auto_record_inner(query_str: &str) {
     let city = params.get("city").cloned().unwrap_or_default().trim().to_string();
     let uule = build_uule(&city);
     let proxy = params.get("proxy").cloned().unwrap_or_default().trim().to_string();
-    let mut out_dir_str = params
-        .get("outDir")
-        .cloned()
-        .unwrap_or_else(|| "~/Desktop/hisstw/recordings".to_string());
-    if out_dir_str.starts_with("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            out_dir_str = format!("{}/{}", home, &out_dir_str[2..]);
-        }
+    let out_dir_str = expand_tilde(
+        &params
+            .get("outDir")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_OUT_DIR.to_string()),
+    );
+    let hl_mode = params.get("hlMode").cloned().unwrap_or_else(|| "auto".to_string());
+    let hl_manual = params.get("hl").cloned().unwrap_or_default();
+    let overlay = matches!(params.get("overlay").map(String::as_str), Some("1" | "true"));
+    let daily_cap: usize = params
+        .get("dailyCap")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_DAILY_CAP);
+    if queries.is_empty() {
+        send_status("ERR:請輸入至少一個關鍵字");
+        return;
     }
-    if queries.is_empty() || domain.is_empty() {
-        send_status("ERR:請輸入至少一個關鍵字與目標網域");
+    if domain.is_empty() || !domain.contains('.') {
+        send_status("ERR:請輸入目標網域（例如 example.com），這版不再預設任何客戶網域");
         return;
     }
 
@@ -1685,6 +1941,28 @@ fn auto_record_inner(query_str: &str) {
     if fs::create_dir_all(&out_dir).is_err() {
         send_status("ERR:無法建立存檔資料夾");
         return;
+    }
+
+    // v2.9.34 P3-17: pre-flight checks.
+    if !std::path::Path::new("/Applications/Google Chrome.app").exists() {
+        send_status("ERR:找不到 /Applications/Google Chrome.app，請先安裝 Google Chrome");
+        return;
+    }
+    if let Some(gb) = free_disk_gb(&out_dir) {
+        if gb < MIN_FREE_DISK_GB {
+            send_status(&format!("ERR:存檔磁碟只剩 {:.1} GB（低於 {} GB），為避免錄到一半寫壞檔案，已停止", gb, MIN_FREE_DISK_GB));
+            return;
+        }
+    }
+    if !["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].iter().any(|p| std::path::Path::new(p).exists()) {
+        send_status("⚠️ 找不到 ffmpeg：影片會以未壓縮原檔保存（檔案較大），建議到 Tab 1 安裝 ffmpeg");
+    }
+    // v2.9.34 P1-9: exit-IP country through the same proxy Chrome will use.
+    let egress = egress_country(&params.get("proxy").cloned().unwrap_or_default());
+    if egress.is_empty() {
+        send_status("⚠️ 查不到出口 IP 國別（Cloudflare trace 無回應），紀錄的 egress_country 會是空白");
+    } else {
+        send_status(&format!("🌐 出口 IP 國別：{}", egress));
     }
 
     let (_, today_str, time_now, recorded_now) = now_parts();
@@ -1717,6 +1995,8 @@ fn auto_record_inner(query_str: &str) {
                 time_now,
                 recorded_now
             );
+            let pend_meta = RecOpts { hl: hl_for_gl(line_gl, &hl_mode, &hl_manual), egress: egress.clone(), overlay };
+            let pend = add_json_fields(&pend, &pend_meta.meta_json());
             upsert_task_json(&out_dir, q, line_gl, &domain, &pend);
         }
     }
@@ -1725,17 +2005,16 @@ fn auto_record_inner(query_str: &str) {
     let mut ok_count = 0usize;
     let mut skip_count = 0usize;
     let mut err_count = 0usize;
+    let mut parse_fail_streak = 0u32;
     for (i, (q, line_gl)) in parsed_tasks.iter().enumerate() {
         if REC_CANCEL.load(Ordering::Relaxed) {
             close_live_chrome();
             send_status(&format!("ERR:已手動停止｜成功 {} / 略過 {} / 失敗 {}", ok_count, skip_count, err_count));
             return;
         }
-        let hl = match line_gl.as_str() {
-            "tw" => "zh-TW",
-            "jp" => "ja",
-            _ => "en",
-        };
+        let hl_owned = hl_for_gl(line_gl, &hl_mode, &hl_manual);
+        let hl = hl_owned.as_str();
+        let opts = RecOpts { hl: hl_owned.clone(), egress: egress.clone(), overlay };
         let idx_label = if total > 1 {
             format!("[{}/{}]", i + 1, total)
         } else {
@@ -1758,6 +2037,7 @@ fn auto_record_inner(query_str: &str) {
                 "nz" => "auckland",
                 "jp" => "tokyo",
                 "my" => "kl",
+                "in" => "mumbai",
                 _ => "",
             }
         } else {
@@ -1768,9 +2048,18 @@ fn auto_record_inner(query_str: &str) {
         } else {
             uule.clone()
         };
-        match record_one_keyword(q, &company, &domain, line_gl, hl, eff_city, eff_uule.as_deref(), &proxy, max_pages, only_found, &out_dir, &idx_label) {
+        if !egress.is_empty() && !gl_matches_country(line_gl, &egress) {
+            send_status(&format!("{} ⚠️ 出口 IP 在 {}，但這筆查的是 {}：結果可能不是當地實際排名", idx_label, egress, line_gl.to_uppercase()));
+        }
+        if count_runs_today(&out_dir, &today_str) >= daily_cap {
+            close_live_chrome();
+            send_status(&format!("ERR:今天已錄 {} 筆，達到每日上限 {} 筆，為降低被 Google 判定異常流量已停止（可在設定調整）｜成功 {} / 略過 {} / 失敗 {}", daily_cap, daily_cap, ok_count, skip_count, err_count));
+            return;
+        }
+        match record_one_keyword(q, &company, &domain, line_gl, hl, eff_city, eff_uule.as_deref(), &proxy, max_pages, only_found, &out_dir, &idx_label, &opts) {
             Ok(()) => {
                 ok_count += 1;
+                parse_fail_streak = 0;
             }
             Err(err) => {
                 if REC_CANCEL.load(Ordering::Relaxed) {
@@ -1786,7 +2075,12 @@ fn auto_record_inner(query_str: &str) {
                     let cf = sp.next().unwrap_or("").to_string();
                     let msg = format!("⚠️ 遇到 Google 真人驗證（{}），已自動止損暫停", ct);
                     (ct, "blocked".to_string(), cf, msg)
+                } else if let Some(pf) = err.strip_prefix("SERP_PARSE:") {
+                    parse_fail_streak += 1;
+                    close_live_chrome();
+                    (String::new(), "none".to_string(), pf.to_string(), "SERP 結構無法解析（第 1 頁找不到任何自然結果，可能是 Google 版面改了）".to_string())
                 } else {
+                    parse_fail_streak = 0;
                     close_live_chrome();
                     (String::new(), "none".to_string(), String::new(), err.clone())
                 };
@@ -1812,7 +2106,12 @@ fn auto_record_inner(query_str: &str) {
                     json_escape(&cap_type),
                     json_escape(&cap_status)
                 );
+                let err_entry = add_json_fields(&err_entry, &opts.meta_json());
                 upsert_task_json(&out_dir, q, line_gl, &domain, &err_entry);
+                if parse_fail_streak >= 2 {
+                    send_status(&format!("ERR:連續 {} 筆「SERP 結構無法解析」，判斷是 Google 版面改變或網路異常，已停止批次（預覽圖已存在資料夾）｜成功 {} / 略過 {} / 失敗 {}", parse_fail_streak, ok_count, skip_count, err_count));
+                    return;
+                }
                 if cap_status == "blocked" {
                     send_status(&format!("ERR:{}（已保留畫面上的無痕視窗：你可親手於該視窗完成驗證後點「▶ 續跑未完成」直接沿用，或切換網路後續跑）", disp_err));
                     return;
