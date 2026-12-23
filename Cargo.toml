@@ -1,7 +1,12 @@
 [package]
 name = "ez2_incognito"
-version = "2.9.35"
+version = "2.9.36"
 edition = "2021"
+
+# v2.9.36 L16/S4: the one place for the version. build-app.sh reads both values
+# (Info.plist) and lib.rs uses CARGO_PKG_VERSION; main.m reads the Info.plist.
+[package.metadata.ez2]
+build = "71"
 
 [lib]
 name = "ez2_incognito"

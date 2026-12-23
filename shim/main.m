@@ -14,13 +14,24 @@ extern int ez2_write_index(const char *dir, const char *content);
 extern char *ez2_rec_logs_json(void);
 extern void ez2_free_string(char *p);
 extern char *ez2_repair_index(const char *txt, int *fixed);
+extern int ez2_http_api_failed(void);
 
 static BOOL has_ffmpeg(void);
+
+// v2.9.36 L11: Chrome may be in /Applications or ~/Applications.
+static NSString *ez2_chrome_bin(void) {
+    NSString *rel = @"Google Chrome.app/Contents/MacOS/Google Chrome";
+    for (NSString *d in @[@"/Applications", [@"~/Applications" stringByExpandingTildeInPath]]) {
+        NSString *p = [d stringByAppendingPathComponent:rel];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:p]) return p;
+    }
+    return nil;
+}
 
 void ez2_get_perm_flags(int *ax, int *sc, int *ch, int *ff) {
     if (ax) *ax = AXIsProcessTrusted() ? 1 : 0;
     if (sc) *sc = CGPreflightScreenCaptureAccess() ? 1 : 0;
-    if (ch) *ch = [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"] ? 1 : 0;
+    if (ch) *ch = (ez2_chrome_bin() != nil) ? 1 : 0;
     if (ff) *ff = has_ffmpeg() ? 1 : 0;
 }
 
@@ -353,7 +364,7 @@ static void ez2_notify_index_write(int code, NSString *what) {
             // "Set up" now means screen recording is allowed.
             BOOL screenOk = CGPreflightScreenCaptureAccess();
             BOOL authorized = screenOk;
-            BOOL chromeOk = [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
+            BOOL chromeOk = (ez2_chrome_bin() != nil);
             if (!chromeOk) {
                 NSAlert *al = [[NSAlert alloc] init];
                 [al setMessageText:@"缺少相依程式：Google Chrome"];
@@ -411,7 +422,9 @@ static void ez2_notify_index_write(int code, NSString *what) {
                                               styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
-    [w setTitle:@"Ez2 無痕查看 · v2.9.35"];
+    // v2.9.36 L16: version comes from Info.plist (written from Cargo.toml).
+    NSString *bundleVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+    [w setTitle:[NSString stringWithFormat:@"Ez2 無痕查看 · v%@", bundleVer]];
     [w setContentMinSize:NSMakeSize(520, 175)];
     [w center];
     [w setDelegate:self];
@@ -442,7 +455,7 @@ static void ez2_notify_index_write(int code, NSString *what) {
                           expand ? @"true" : @"false",
                           [reason stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"],
                           screenOk ? @"true" : @"false",
-                          [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"] ? @"true" : @"false",
+                          (ez2_chrome_bin() != nil) ? @"true" : @"false",
                           has_ffmpeg() ? @"true" : @"false",
                           certOk ? @"true" : @"false"];
 }
@@ -513,7 +526,7 @@ static void ez2_notify_index_write(int code, NSString *what) {
     } else if ([body isEqualToString:@"recheckPerms"]) {
         BOOL ax = AXIsProcessTrusted();
         BOOL sc = CGPreflightScreenCaptureAccess();
-        BOOL ch = [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
+        BOOL ch = (ez2_chrome_bin() != nil);
         BOOL ff = has_ffmpeg();
         NSString *cerPath = [[NSBundle mainBundle] pathForResource:@"Ez2LocalSign" ofType:@"cer"];
         BOOL certOk = NO;
@@ -525,7 +538,8 @@ static void ez2_notify_index_write(int code, NSString *what) {
             [vt setStandardError:[NSPipe pipe]];
             @try { [vt launch]; [vt waitUntilExit]; certOk = ([vt terminationStatus] == 0); } @catch (NSException *e) {}
         }
-        NSString *js = [NSString stringWithFormat:@"if(window.updatePerms)updatePerms(%@,%@,true,%@,%@,%@);",
+        NSString *js = [NSString stringWithFormat:@"window.gApiFailed=%@;if(window.updatePerms)updatePerms(%@,%@,true,%@,%@,%@);",
+                        ez2_http_api_failed() ? @"true" : @"false",
                         ax ? @"true" : @"false", sc ? @"true" : @"false", ch ? @"true" : @"false", ff ? @"true" : @"false", certOk ? @"true" : @"false"];
         if (gWizWebView) [gWizWebView evaluateJavaScript:js completionHandler:nil];
     } else if ([body isEqualToString:@"installTrustCert"]) {
@@ -689,8 +703,41 @@ static void ez2_notify_index_write(int code, NSString *what) {
                 // v2.9.35 M10: copy/hash/zip off the main thread so the window never freezes.
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 NSData *fData = [filesJson dataUsingEncoding:NSUTF8StringEncoding];
-                NSArray *files = [NSJSONSerialization JSONObjectWithData:fData options:0 error:nil];
+                id fParsed = [NSJSONSerialization JSONObjectWithData:fData options:0 error:nil];
+                // v2.9.36 L9: {"files":[...],"expect":{"rel":"sha256 recorded at capture"}}
+                // (a plain array from older pages still works).
+                NSArray *files = nil;
+                NSDictionary *expect = nil;
+                if ([fParsed isKindOfClass:[NSArray class]]) files = fParsed;
+                else if ([fParsed isKindOfClass:[NSDictionary class]]) {
+                    if ([fParsed[@"files"] isKindOfClass:[NSArray class]]) files = fParsed[@"files"];
+                    if ([fParsed[@"expect"] isKindOfClass:[NSDictionary class]]) expect = fParsed[@"expect"];
+                }
                 NSFileManager *fm = [NSFileManager defaultManager];
+                void (^fail)(NSString *) = ^(NSString *why) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (gWizWebView) {
+                            NSString *js = [NSString stringWithFormat:@"if(window.onZipExported)onZipExported(null,%@);", ez2_js_string_literal(why)];
+                            [gWizWebView evaluateJavaScript:js completionHandler:nil];
+                        }
+                    });
+                };
+                // v2.9.36 L9: the files are copied once to a temp folder and once into the
+                // zip, so check both disks have room for about that much first.
+                {
+                    unsigned long long need = [html lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+                    for (id fn in files ?: @[]) {
+                        if (![fn isKindOfClass:[NSString class]]) continue;
+                        need += [[fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:fn] error:nil] fileSize];
+                    }
+                    need += 50ULL * 1024 * 1024;   // margin
+                    unsigned long long freeTmp = [[[fm attributesOfFileSystemForPath:NSTemporaryDirectory() error:nil] objectForKey:NSFileSystemFreeSize] unsignedLongLongValue];
+                    unsigned long long freeDst = [[[fm attributesOfFileSystemForPath:dir error:nil] objectForKey:NSFileSystemFreeSize] unsignedLongLongValue];
+                    if ((freeTmp && freeTmp < need) || (freeDst && freeDst < need)) {
+                        fail([NSString stringWithFormat:@"磁碟空間不足：打包約需 %llu MB，可用空間不夠。請清出空間後再試。", need / (1024 * 1024)]);
+                        return;
+                    }
+                }
                 NSDateFormatter *df = [[NSDateFormatter alloc] init];
                 [df setDateFormat:@"yyyyMMdd-HHmmss"];
                 NSString *stamp = [df stringFromDate:[NSDate date]];
@@ -714,6 +761,7 @@ static void ez2_notify_index_write(int code, NSString *what) {
                     }
                 }
                 // v2.9.34 P2-14b: manifest.json with SHA-256 of every packaged file.
+                NSUInteger mismatch = 0;
                 {
                     NSMutableArray *mf = [NSMutableArray array];
                     NSDirectoryEnumerator *en = [fm enumeratorAtPath:stageDir];
@@ -724,13 +772,23 @@ static void ez2_notify_index_write(int code, NSString *what) {
                         if (![fm fileExistsAtPath:absPath isDirectory:&isDir] || isDir) continue;
                         NSString *h = ez2_sha256_file(absPath);
                         NSDictionary *at = [fm attributesOfItemAtPath:absPath error:nil];
-                        [mf addObject:@{@"file": rel, @"bytes": @([at fileSize]), @"sha256": (h ?: @"")}];
+                        NSMutableDictionary *item = [@{@"file": rel, @"bytes": @([at fileSize]), @"sha256": (h ?: @"")} mutableCopy];
+                        // v2.9.36 L9: compare with the hash written when it was recorded.
+                        NSString *want = [expect[rel] isKindOfClass:[NSString class]] ? expect[rel] : nil;
+                        if (want.length) {
+                            item[@"recorded_sha256"] = want;
+                            BOOL ok = h && [[h lowercaseString] isEqualToString:[want lowercaseString]];
+                            item[@"matches_recording"] = @(ok);
+                            if (!ok) mismatch++;
+                        }
+                        [mf addObject:item];
                     }
                     NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
                     NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
                     NSDictionary *manifest = @{@"generator": [@"Ez2 無痕查看 " stringByAppendingString:ver],
                                                @"created_at": [iso stringFromDate:[NSDate date]],
                                                @"algorithm": @"SHA-256",
+                                               @"files_changed_since_recording": @(mismatch),
                                                @"files": mf};
                     NSData *mj = [NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:nil];
                     if (mj) [mj writeToFile:[stageDir stringByAppendingPathComponent:@"manifest.json"] atomically:YES];
@@ -742,16 +800,20 @@ static void ez2_notify_index_write(int code, NSString *what) {
                 NSTask *t = [[NSTask alloc] init];
                 [t setLaunchPath:@"/usr/bin/ditto"];
                 [t setArguments:@[@"-c", @"-k", @"--keepParent", stageDir, zipPath]];
-                @try { [t launch]; [t waitUntilExit]; } @catch (NSException *e) {}
+                int zrc = -1;
+                @try { [t launch]; [t waitUntilExit]; zrc = [t terminationStatus]; } @catch (NSException *e) {}
                 [fm removeItemAtPath:stageParent error:nil];
-                BOOL made = [fm fileExistsAtPath:zipPath];
+                BOOL made = (zrc == 0) && [fm fileExistsAtPath:zipPath];
+                if (!made) {
+                    [fm removeItemAtPath:zipPath error:nil];
+                    fail([NSString stringWithFormat:@"ZIP 打包失敗（ditto 結束代碼 %d），沒有產生交付包。", zrc]);
+                    return;
+                }
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (made) {
-                        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:zipPath]]];
-                        if (gWizWebView) {
-                            NSString *js = [NSString stringWithFormat:@"if(window.onZipExported)onZipExported(%@);", ez2_js_string_literal(zipName)];
-                            [gWizWebView evaluateJavaScript:js completionHandler:nil];
-                        }
+                    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:zipPath]]];
+                    if (gWizWebView) {
+                        NSString *js = [NSString stringWithFormat:@"if(window.onZipExported)onZipExported(%@,null,%lu);", ez2_js_string_literal(zipName), (unsigned long)mismatch];
+                        [gWizWebView evaluateJavaScript:js completionHandler:nil];
                     }
                 });
                 });
@@ -841,8 +903,7 @@ static void ez2_notify_index_write(int code, NSString *what) {
         NSString *host = [u.host lowercaseString] ?: @"";
         BOOL googleHost = [host isEqualToString:@"google.com"] || [host hasSuffix:@".google.com"];
         if (u && [u.scheme isEqualToString:@"https"] && googleHost) {
-            NSString *chromeBin = @"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-            if ([[NSFileManager defaultManager] fileExistsAtPath:chromeBin]) {
+            if (ez2_chrome_bin() != nil) {
                 NSTask *t = [[NSTask alloc] init];
                 [t setLaunchPath:@"/usr/bin/open"];
                 [t setArguments:@[@"-na", @"Google Chrome", @"--args", @"--incognito", uStr]];
@@ -994,7 +1055,12 @@ static void ez2_notify_index_write(int code, NSString *what) {
         NSAlert *al = [[NSAlert alloc] init];
         [al setAlertStyle:NSAlertStyleWarning];
         [al setMessageText:@"確定要關閉「Ez2 無痕查看」嗎？"];
-        [al setInformativeText:@"點擊左上角紅色 ✕ 將會結束整個程式。\n\n若只是要關閉預覽大圖或影片彈窗，請點「取消」，並改按視窗右上角紅色的「關閉 ✕」按鈕。"];
+        if (ez2_is_recording()) {
+            // v2.9.36 L10: say plainly that a running batch will be cut short.
+            [al setInformativeText:@"⚠️ 自動錄影正在進行中。\n\n現在結束會中斷這個批次：正在錄的這組不會完成，之後的關鍵字也不會錄。已完成的紀錄與影片都會保留，之後可在 Tab 4 按「▶ 續跑未完成」補錄。\n\n結束前會等幾秒讓錄影收尾。"];
+        } else {
+            [al setInformativeText:@"點擊左上角紅色 ✕ 將會結束整個程式。\n\n若只是要關閉預覽大圖或影片彈窗，請點「取消」，並改按視窗右上角紅色的「關閉 ✕」按鈕。"];
+        }
         [al addButtonWithTitle:@"取消（繼續使用）"];
         [al addButtonWithTitle:@"確定結束程式"];
         return ([al runModal] == NSAlertSecondButtonReturn);
@@ -1021,7 +1087,7 @@ static void ez2_notify_index_write(int code, NSString *what) {
             // "Set up" now means screen recording is allowed.
             BOOL screenOk = CGPreflightScreenCaptureAccess();
             BOOL authorized = screenOk;
-            BOOL chromeOk = [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
+            BOOL chromeOk = (ez2_chrome_bin() != nil);
             if (!chromeOk) {
                 NSAlert *al = [[NSAlert alloc] init];
                 [al setMessageText:@"缺少相依程式：Google Chrome"];
@@ -1049,7 +1115,7 @@ static void ez2_notify_index_write(int code, NSString *what) {
                     [ud synchronize];
                 }
             }
-            NSString *curVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"2.9.35";
+            NSString *curVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0";
             NSString *lastVer = [ud stringForKey:@"lastSeenVersion"];
             BOOL isNewer = (lastVer != nil) && ([curVer compare:lastVer options:NSNumericSearch] == NSOrderedDescending);
             BOOL expand = (!authorized) || isNewer;

@@ -122,4 +122,43 @@ t('UI-only fields are stripped before saving', () => {
   assert.deepEqual(c, { q: 'k', id: 'r1' });
   assert.match(rowApi.genRowId(), /^u[a-z0-9]+-[a-z0-9]+$/);
 });
+t('re-run uses the original settings and puts Tab 3 back afterwards', () => {
+  const el = {};
+  for (const id of ['recSkipMode', 'recHlMode', 'recHlManual', 'recGl']) el[id] = { value: '' };
+  el.recOrganic = { checked: false };
+  Object.assign(el.recSkipMode, { value: 'today' });
+  Object.assign(el.recHlMode, { value: 'auto' });
+  Object.assign(el.recGl, { value: 'tw' });
+  let city = 'auto';
+  const env = {
+    document: { getElementById: (id) => el[id] },
+    getEffectiveRecCity: () => city,
+    setEffectiveRecCity: (c) => { city = c; },
+    populateRecCityOptions: () => {},
+  };
+  const code = `let gRerunRestore=null;${fnSrc('prefillRerunFrom')}${fnSrc('restoreAfterRerun')};return {prefillRerunFrom, restoreAfterRerun};`;
+  const f = new Function(...Object.keys(env), code)(...Object.values(env));
+  const notes = f.prefillRerunFrom([{ hl: 'de', gl: 'de', city: 'Berlin', rank_method: 'organic-v1' }]);
+  assert.deepEqual(notes, []);
+  assert.equal(el.recHlMode.value, 'manual');
+  assert.equal(el.recHlManual.value, 'de');
+  assert.equal(el.recGl.value, 'de');
+  assert.equal(city, 'Berlin');
+  assert.equal(el.recOrganic.checked, true);
+  assert.equal(el.recSkipMode.value, 'none');
+  f.restoreAfterRerun();
+  assert.equal(el.recSkipMode.value, 'today');
+  assert.equal(el.recHlMode.value, 'auto');
+  assert.equal(el.recGl.value, 'tw');
+  assert.equal(city, 'auto');
+  assert.equal(el.recOrganic.checked, false);
+  // old rows without hl → legacy language mode; mixed cities → country default
+  const n2 = f.prefillRerunFrom([{ gl: 'uk', city: 'London' }, { gl: 'uk', city: 'Leeds' }]);
+  assert.equal(el.recHlMode.value, 'legacy');
+  assert.equal(el.recGl.value, 'gb');
+  assert.equal(city, 'auto');
+  assert.equal(n2.length, 1);
+  f.restoreAfterRerun();
+});
+
 console.log(`wizard-logic: ${n} tests passed`);

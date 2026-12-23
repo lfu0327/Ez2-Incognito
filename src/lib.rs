@@ -44,6 +44,13 @@ fn detect_captcha_kind(cdp: &mut CdpWs) -> Option<String> {
 }
 static REC_LOGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static API_STARTED: AtomicBool = AtomicBool::new(false);
+static HTTP_BIND_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// v2.9.36 L13: 1 when the local API could not bind 127.0.0.1:19527.
+#[no_mangle]
+pub extern "C" fn ez2_http_api_failed() -> i32 {
+    i32::from(HTTP_BIND_FAILED.load(Ordering::Acquire))
+}
 static API_TOKEN: OnceLock<String> = OnceLock::new();
 static INDEX_LOCK: Mutex<()> = Mutex::new(());
 
@@ -53,8 +60,12 @@ static INDEX_LOCK: Mutex<()> = Mutex::new(());
 const DEFAULT_REC_ROOT: &str = "~/Desktop/hisstw";
 const DEFAULT_OUT_DIR: &str = "~/Desktop/hisstw/recordings";
 const BACKUP_KEEP: usize = 300;
+/// v2.9.36 L12: backup folder size and age limits (the newest BACKUP_MIN_KEEP stay).
+const BACKUP_MAX_BYTES: u64 = 500 * 1024 * 1024;
+const BACKUP_MAX_DAYS: u64 = 90;
+const BACKUP_MIN_KEEP: usize = 20;
 const SCHEMA_VERSION: u32 = 2;
-const APP_VERSION: &str = "2.9.35";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MIN_FREE_DISK_GB: f64 = 2.0;
 /// v2.9.35 M14: Google result pages per day, all folders together.
 const DEFAULT_DAILY_CAP: usize = 400;
@@ -73,7 +84,7 @@ fn normalize_domain(raw: &str) -> String {
     let t = raw.trim().to_lowercase();
     let t = t.trim_start_matches("https://").trim_start_matches("http://");
     let t = t.trim_start_matches("www.");
-    let host = t.split(|c| c == '/' || c == '?' || c == '#' || c == ':').next().unwrap_or("");
+    let host = t.split(['/', '?', '#', ':']).next().unwrap_or("");
     host.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect()
 }
 
@@ -252,8 +263,24 @@ impl RecOpts {
     }
 }
 
+#[cfg(not(test))]
 fn home_dir() -> String {
     std::env::var("HOME").unwrap_or_default()
+}
+
+/// v2.9.36 L15: tests never touch the real home folder and never change the
+/// process-wide HOME variable (other tests run in parallel threads).
+#[cfg(test)]
+static TEST_HOME: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(test)]
+fn home_dir() -> String {
+    let cur = TEST_HOME.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    cur.unwrap_or_else(|| {
+        let d = std::env::temp_dir().join(format!("ez2test-default-home-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        d.to_string_lossy().to_string()
+    })
 }
 
 fn expand_tilde(s: &str) -> String {
@@ -371,7 +398,7 @@ fn millis_stamp() -> String {
     format!("{}-{:03}", now_parts().0, ms)
 }
 
-fn backup_index(out_dir: &PathBuf) {
+fn backup_index(out_dir: &Path) {
     let idx_path = out_dir.join("index.json");
     if !idx_path.exists() {
         return;
@@ -387,18 +414,36 @@ fn backup_index(out_dir: &PathBuf) {
         n += 1;
     }
     let _ = fs::copy(&idx_path, &dest);
-    // Keep only the newest BACKUP_KEEP backups (only our own index-*.json copies).
-    if let Ok(rd) = fs::read_dir(&bdir) {
+    prune_backups(&bdir, BACKUP_KEEP, BACKUP_MAX_BYTES, BACKUP_MAX_DAYS, BACKUP_MIN_KEEP);
+}
+
+/// Keep only the newest `keep` backups (only our own index-*.json copies).
+fn prune_backups(bdir: &Path, keep: usize, max_bytes: u64, max_days: u64, min_keep: usize) {
+    if let Ok(rd) = fs::read_dir(bdir) {
         let mut names: Vec<String> = rd
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|n| n.starts_with("index-") && n.ends_with(".json"))
             .collect();
-        if names.len() > BACKUP_KEEP {
-            names.sort();
-            let extra = names.len() - BACKUP_KEEP;
-            for n in names.into_iter().take(extra) {
-                let _ = fs::remove_file(bdir.join(n));
+        // v2.9.36 L12: besides the count, keep the folder under BACKUP_MAX_BYTES and drop
+        // copies older than BACKUP_MAX_DAYS, but always keep the newest BACKUP_MIN_KEEP.
+        names.sort();
+        names.reverse(); // newest first (names carry a millisecond stamp)
+        let now = SystemTime::now();
+        let mut total: u64 = 0;
+        for (i, n) in names.iter().enumerate() {
+            let p = bdir.join(n);
+            let meta = fs::metadata(&p).ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let age_days = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .map(|d| d.as_secs() / 86_400)
+                .unwrap_or(0);
+            total += size;
+            let over = i >= keep || total > max_bytes || age_days > max_days;
+            if over && i >= min_keep {
+                let _ = fs::remove_file(&p);
             }
         }
     }
@@ -437,6 +482,26 @@ struct CleanChromeSession {
     port: u16,
     prof_dir: String,
     proxy: String,
+    /// v2.9.36 L11: DevTools path of the tab this app opened, so a tab the user opens
+    /// in the recorder's Chrome is never driven by mistake.
+    page_ws: String,
+}
+
+/// v2.9.36 L11: Chrome in /Applications or ~/Applications.
+fn chrome_bin() -> Option<PathBuf> {
+    let rel = "Google Chrome.app/Contents/MacOS/Google Chrome";
+    [PathBuf::from("/Applications"), PathBuf::from(expand_tilde("~/Applications"))]
+        .into_iter()
+        .map(|d| d.join(rel))
+        .find(|p| p.exists())
+}
+
+/// v2.9.36 L11: the page target whose DevTools path matches `want`, else the first page.
+fn pick_page_ws(json_str: &str, want: &str) -> Option<String> {
+    if !want.is_empty() && json_str.contains(want) {
+        return Some(want.to_string());
+    }
+    extract_ws_path(json_str)
 }
 
 static LIVE_CHROME: OnceLock<Mutex<Option<CleanChromeSession>>> = OnceLock::new();
@@ -465,11 +530,13 @@ fn close_live_chrome() {
 fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str) -> Result<CdpWs, String> {
     let m = LIVE_CHROME.get_or_init(|| Mutex::new(None));
     let mut reuse_port: Option<u16> = None;
+    let mut reuse_ws = String::new();
     if let Ok(mut guard) = m.lock() {
         if let Some(sess) = guard.as_mut() {
             let alive = sess.child.try_wait().ok().flatten().is_none();
             if alive && sess.proxy == proxy {
                 reuse_port = Some(sess.port);
+                reuse_ws = sess.page_ws.clone();
             } else {
                 LIVE_CHROME_PID.store(0, Ordering::Release);
                 let _ = sess.child.kill();
@@ -480,14 +547,14 @@ fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str
         }
     }
     if let Some(port) = reuse_port {
-        if let Some(ws_path) = http_get_local(port, "/json/list").and_then(|j| extract_ws_path(&j)) {
+        if let Some(ws_path) = http_get_local(port, "/json/list").and_then(|j| pick_page_ws(&j, &reuse_ws)) {
             if let Some(mut cdp) = CdpWs::connect(port, &ws_path) {
                 SESSION_SEQ.fetch_add(1, Ordering::AcqRel);
                 send_status(&format!("{} 沿用乾淨無痕視窗前往 Google 首頁（{}）…", idx_label, gl.to_uppercase()));
                 // v2.9.36 H2: mark the current (old) document first. The readiness check
                 // waits until this marker is gone, so an old results page can never be
                 // mistaken for the freshly loaded Google home page.
-                let nav_js = format!("window.__ez2Old=1;window.location.href='{}';'NAV'", js_sq(&home_url));
+                let nav_js = format!("window.__ez2Old=1;window.location.href='{}';'NAV'", js_sq(home_url));
                 let _ = cdp.eval_js(&nav_js);
                 thread::sleep(Duration::from_millis(550));
                 return Ok(cdp);
@@ -496,19 +563,20 @@ fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str
         close_live_chrome();
     }
 
-    let port: u16 = TcpListener::bind(("127.0.0.1", 0))
-        .ok()
-        .and_then(|l| l.local_addr().ok())
-        .map(|a| a.port())
-        .unwrap_or(19229);
-    let prof_dir = format!("/tmp/ez2-rec-prof-{}", port);
+    // v2.9.36 L11: Chrome picks its own free DevTools port (port 0) and writes it to
+    // DevToolsActivePort, so there is no race between choosing a port and using it.
+    let Some(chrome_path) = chrome_bin() else {
+        return Err("找不到 Google Chrome（/Applications 或 ~/Applications）".to_string());
+    };
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    let prof_dir = format!("/tmp/ez2-rec-prof-{}-{:x}", std::process::id(), nanos);
     let _ = fs::remove_dir_all(&prof_dir);
 
     send_status(&format!("{} 開啟乾淨無痕 Chrome（{}）…", idx_label, gl.to_uppercase()));
     let mut chrome_args = vec![
         "--incognito".to_string(),
         format!("--user-data-dir={}", prof_dir),
-        format!("--remote-debugging-port={}", port),
+        "--remote-debugging-port=0".to_string(),
         "--window-position=60,60".to_string(),
         "--window-size=1280,820".to_string(),
         "--no-first-run".to_string(),
@@ -518,7 +586,7 @@ fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str
         chrome_args.push(format!("--proxy-server={}", proxy));
     }
     chrome_args.push(home_url.to_string());
-    let mut chrome = Command::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    let mut chrome = Command::new(&chrome_path)
         .args(&chrome_args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -526,15 +594,25 @@ fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str
         .map_err(|e| format!("無法啟動 Chrome ({})", e))?;
 
     let mut ws_path = None;
-    for _ in 0..30 {
-        if let Some(j) = http_get_local(port, "/json/list") {
-            if let Some(wp) = extract_ws_path(&j) {
-                ws_path = Some(wp);
-                break;
+    let mut port: u16 = 0;
+    for _ in 0..40 {
+        if port == 0 {
+            port = fs::read_to_string(format!("{}/DevToolsActivePort", prof_dir))
+                .ok()
+                .and_then(|t| t.lines().next().and_then(|l| l.trim().parse().ok()))
+                .unwrap_or(0);
+        }
+        if port != 0 {
+            if let Some(j) = http_get_local(port, "/json/list") {
+                if let Some(wp) = extract_ws_path(&j) {
+                    ws_path = Some(wp);
+                    break;
+                }
             }
         }
         thread::sleep(Duration::from_millis(250));
     }
+    let page_ws = ws_path.clone().unwrap_or_default();
     let Some(cdp) = ws_path.and_then(|p| CdpWs::connect(port, &p)) else {
         let _ = chrome.kill();
         let _ = chrome.wait();
@@ -549,6 +627,7 @@ fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str
             port,
             prof_dir,
             proxy: proxy.to_string(),
+            page_ws,
         });
     }
     Ok(cdp)
@@ -699,7 +778,7 @@ fn validate_url(raw: &str) -> Result<Params, &'static str> {
         return Err("bad scheme");
     }
     let rest = &trimmed[15..];
-    let query = rest.splitn(2, '?').nth(1).unwrap_or("");
+    let query = rest.split_once('?').map(|x| x.1).unwrap_or("");
     let params = parse_query(query);
 
     let q = params.get("q").cloned().unwrap_or_default();
@@ -1013,7 +1092,8 @@ impl CdpWs {
         let id_pat2 = format!("\"id\":{}}}", id);
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if let Some(msg) = self.recv_text() {
+            {
+                let msg = self.recv_text()?;
                 if msg.contains(&id_pat) || msg.contains(&id_pat2) {
                     let key = "\"data\":\"";
                     if let Some(pos) = msg.find(key) {
@@ -1024,8 +1104,6 @@ impl CdpWs {
                     }
                     return None;
                 }
-            } else {
-                return None;
             }
         }
         None
@@ -1047,12 +1125,11 @@ impl CdpWs {
         let id_pat2 = format!("\"id\":{}}}", id);
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
-            if let Some(msg) = self.recv_text() {
+            {
+                let msg = self.recv_text()?;
                 if msg.contains(&id_pat) || msg.contains(&id_pat2) {
                     return Some(msg);
                 }
-            } else {
-                return None;
             }
         }
         None
@@ -1126,11 +1203,10 @@ fn slugify(s: &str) -> String {
             for lc in c.to_lowercase() {
                 out.push(lc);
             }
-        } else if c.is_whitespace() || c == '-' || c == '_' {
-            if !out.ends_with('-') {
+        } else if (c.is_whitespace() || c == '-' || c == '_')
+            && !out.ends_with('-') {
                 out.push('-');
             }
-        }
     }
     let trimmed = out.trim_matches('-').to_string();
     if trimmed.is_empty() {
@@ -1381,7 +1457,7 @@ fn clean_query_line(line: &str) -> String {
 
 fn base64_encode(bytes: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -1465,7 +1541,52 @@ fn build_uule(city_code: &str) -> Option<String> {
     Some(format!("w+CAIQICI{}{}", ch, base64_encode(b)))
 }
 
+#[repr(C)]
+struct Tm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+    tm_gmtoff: i64,
+    tm_zone: *const c_char,
+}
+
+extern "C" {
+    fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+}
+
+/// v2.9.36 L12: local time via libc instead of starting /bin/date every call.
 fn now_parts() -> (String, String, String, String) {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let mut tm = Tm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null(),
+    };
+    // SAFETY: both pointers are valid for the call; localtime_r only writes into `tm`.
+    if !unsafe { localtime_r(&secs, &mut tm) }.is_null() {
+        let (y, mo, d) = (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+        let (h, mi, se) = (tm.tm_hour, tm.tm_min, tm.tm_sec);
+        return (
+            format!("{:04}{:02}{:02}-{:02}{:02}{:02}", y, mo, d, h, mi, se),
+            format!("{:04}-{:02}-{:02}", y, mo, d),
+            format!("{:02}:{:02}:{:02}", h, mi, se),
+            format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, se),
+        );
+    }
     if let Ok(out) = Command::new("/bin/date")
         .arg("+%Y%m%d-%H%M%S|%Y-%m-%d|%H:%M:%S|%Y-%m-%d %H:%M:%S")
         .output()
@@ -1485,7 +1606,7 @@ fn now_parts() -> (String, String, String, String) {
     ("00000000-000000".into(), "2026-01-01".into(), "00:00:00".into(), "2026-01-01 00:00:00".into())
 }
 
-fn is_already_recorded(out_dir: &PathBuf, q: &str, gl: &str, domain: &str, skip_mode: &str, today: &str) -> bool {
+fn is_already_recorded(out_dir: &Path, q: &str, gl: &str, domain: &str, skip_mode: &str, today: &str) -> bool {
     if skip_mode == "none" {
         return false;
     }
@@ -1928,6 +2049,7 @@ fn parse_geo_json(val: &str) -> GeoInfo {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_one_keyword(
     q: &str,
     company: &str,
@@ -1943,6 +2065,9 @@ fn record_one_keyword(
     idx_label: &str,
     opts: &RecOpts,
 ) -> Result<(), String> {
+    // v2.9.36 L12: the record's date/time is when this keyword started, so a search
+    // that runs past midnight is not filed under the next day.
+    let started = now_parts();
     let mut home_url = format!("https://www.google.com/?gl={}&hl={}&pws=0", gl, hl);
     if let Some(u) = uule {
         home_url.push_str("&uule=");
@@ -2329,7 +2454,7 @@ fn record_one_keyword(
 
     stop_screencapture(&mut sc);
 
-    let (stamp, date_str, time_str, recorded_at) = now_parts();
+    let (stamp, date_str, time_str, recorded_at) = started;
     let slug = slugify(q);
     let any_geo = geo.aio_cited || geo.featured_snippet || geo.paa_cited;
     let (save_page, save_rank, has_hit) = match (found_page, found_rank) {
@@ -2661,8 +2786,8 @@ fn auto_record_inner(query_str: &str) {
     }
 
     // v2.9.34 P3-17: pre-flight checks.
-    if !std::path::Path::new("/Applications/Google Chrome.app").exists() {
-        send_status("ERR:找不到 /Applications/Google Chrome.app，請先安裝 Google Chrome");
+    if chrome_bin().is_none() {
+        send_status("ERR:找不到 Google Chrome（/Applications 或 ~/Applications），請先安裝 Google Chrome");
         return;
     }
     if let Some(gb) = free_disk_gb(&out_dir) {
@@ -2949,7 +3074,7 @@ fn send_http_cors(mut stream: TcpStream, status: &str, ctype: &str, body: &str, 
         status,
         ctype,
         cors,
-        body.as_bytes().len(),
+        body.len(),
         body
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -3050,8 +3175,8 @@ fn json_to_query(body: &str) -> String {
                 continue;
             }
             let after_colon = after_k[1..].trim_start();
-            if after_colon.starts_with('"') {
-                let val = json_unescape_until_quote(&after_colon[1..]).0.replace('\r', "");
+            if let Some(quoted) = after_colon.strip_prefix('"') {
+                let val = json_unescape_until_quote(quoted).0.replace('\r', "");
                 pairs.push(format!("{}={}", key, percent_encode(&val)));
             } else {
                 let end = after_colon
@@ -3066,6 +3191,27 @@ fn json_to_query(body: &str) -> String {
         }
     }
     pairs.join("&")
+}
+
+/// v2.9.36 L13: compare tokens without stopping at the first differing byte.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// v2.9.36 L13: only requests addressed to this machine (blocks DNS-rebinding pages
+/// that resolve their own host name to 127.0.0.1). A missing Host is a local tool.
+fn host_ok(host: Option<&str>) -> bool {
+    match host {
+        None => true,
+        Some(h) => {
+            let h = h.trim().to_ascii_lowercase();
+            let name = h.rsplit_once(':').map(|(n, p)| if p.chars().all(|c| c.is_ascii_digit()) { n } else { h.as_str() }).unwrap_or(h.as_str());
+            matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+        }
+    }
 }
 
 fn handle_http_client(mut stream: TcpStream) {
@@ -3112,6 +3258,10 @@ fn handle_http_client(mut stream: TcpStream) {
             }
         }
     }
+    if !host_ok(headers.get("host").map(String::as_str)) {
+        send_http(stream, "403 Forbidden", "application/json", "{\"error\":\"bad_host\"}");
+        return;
+    }
     let origin = headers.get("origin").cloned();
     let wizard_origin: Option<&str> = match origin.as_deref() {
         Some(o) if o == "null" || o.starts_with("file://") => Some(o),
@@ -3121,7 +3271,7 @@ fn handle_http_client(mut stream: TcpStream) {
     let token_ok = origin.is_none()
         && headers
             .get("x-ez2-token")
-            .map(|t| !t.is_empty() && t.as_str() == api_token())
+            .map(|t| !t.is_empty() && ct_eq(t.as_bytes(), api_token().as_bytes()))
             .unwrap_or(false);
     let first_line = raw.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
@@ -3141,10 +3291,17 @@ fn handle_http_client(mut stream: TcpStream) {
             let (mut ax, mut sc, mut ch, mut ff) = (0i32, 0i32, 0i32, 0i32);
             unsafe { ez2_get_perm_flags(&mut ax, &mut sc, &mut ch, &mut ff) };
             let running = REC_RUNNING.load(Ordering::Acquire);
-            let out = format!(
-                "{{\"ok\":true,\"version\":\"{}\",\"ax\":{},\"screen\":{},\"chrome\":{},\"ffmpeg\":{},\"running\":{}}}",
-                APP_VERSION, ax != 0, sc != 0, ch != 0, ff != 0, running
-            );
+            // v2.9.36 L13: any page can send "Origin: null" (sandboxed iframe), so
+            // browser requests only learn that the app is up, its version and the
+            // running flag; permission details need a non-browser request.
+            let out = if origin.is_some() {
+                format!("{{\"ok\":true,\"version\":\"{}\",\"running\":{}}}", APP_VERSION, running)
+            } else {
+                format!(
+                    "{{\"ok\":true,\"version\":\"{}\",\"ax\":{},\"screen\":{},\"chrome\":{},\"ffmpeg\":{},\"running\":{}}}",
+                    APP_VERSION, ax != 0, sc != 0, ch != 0, ff != 0, running
+                )
+            };
             send_http_cors(stream, "200 OK", "application/json", &out, wizard_origin);
         }
         ("GET", "/status") => {
@@ -3152,7 +3309,8 @@ fn handle_http_client(mut stream: TcpStream) {
             // including Origin: null sandboxes, sees just the running flag.
             let running = REC_RUNNING.load(Ordering::Acquire);
             let out = if token_ok { rec_logs_json() } else { format!("{{\"running\":{}}}", running) };
-            send_http_cors(stream, "200 OK", "application/json", &out, wizard_origin);
+            // v2.9.36 L13: the app's own page reads logs through the app, not here.
+            send_http(stream, "200 OK", "application/json", &out);
         }
         (_, "/stop") | (_, "/record") | (_, "/results") if !matches!((method, path), ("POST", "/stop") | ("POST", "/record") | ("GET", "/results")) => {
             send_http(stream, "405 Method Not Allowed", "application/json", "{\"error\":\"method_not_allowed\",\"hint\":\"/record and /stop are POST only\"}");
@@ -3222,7 +3380,13 @@ pub extern "C" fn ez2_start_http_api() {
     }
     let _ = api_token();
     thread::spawn(|| {
-        if let Ok(listener) = TcpListener::bind("127.0.0.1:19527") {
+        let bound = TcpListener::bind("127.0.0.1:19527");
+        if let Err(e) = &bound {
+            // v2.9.36 L13: say so instead of failing silently (Tab 1 shows it too).
+            log_rec(&format!("⚠️ 本機 API 無法使用 127.0.0.1:19527（{}），可能已有另一個 Ez2 無痕查看在執行", e));
+            HTTP_BIND_FAILED.store(true, Ordering::Release);
+        }
+        if let Ok(listener) = bound {
             for stream in listener.incoming().flatten() {
                 // v2.9.35 L11: cap concurrent connections so a flood can't spawn
                 // unbounded threads; extra ones are closed straight away.
@@ -3298,8 +3462,39 @@ pub extern "C" fn ez2_is_recording() -> i32 {
 pub extern "C" fn ez2_cleanup_session() {
     // v2.9.35 H2: app quit / window close also stops a running batch and recorder.
     REC_CANCEL.store(true, Ordering::Relaxed);
+    let sc_pid = SC_PID.load(Ordering::Acquire);
     kill_orphan_screencapture();
+    // v2.9.36 L10: wait (briefly) for screencapture to finish writing the file and for
+    // the batch thread to save what it has, instead of quitting right after SIGINT.
+    if sc_pid != 0 {
+        for _ in 0..30 {
+            let alive = Command::new("/bin/kill")
+                .args(["-0", &sc_pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    for _ in 0..50 {
+        if !REC_RUNNING.load(Ordering::Acquire) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
     close_live_chrome();
+    // leftover recorder profiles from a crash or a forced quit (never recordings)
+    if let Ok(rd) = fs::read_dir("/tmp") {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with("ez2-rec-prof-") {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+    }
 }
 
 #[no_mangle]
@@ -3375,9 +3570,13 @@ mod tests {
         let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!("ez2test-{}-{}", std::process::id(), random_hex(4)));
         fs::create_dir_all(home.join("Desktop/hisstw/recordings")).unwrap();
-        std::env::set_var("HOME", &home);
-        f(&home);
+        *TEST_HOME.lock().unwrap_or_else(|e| e.into_inner()) = Some(home.to_string_lossy().to_string());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&home)));
+        *TEST_HOME.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = fs::remove_dir_all(&home);
+        if let Err(e) = r {
+            std::panic::resume_unwind(e);
+        }
     }
     static TEST_HOME_LOCK: Mutex<()> = Mutex::new(());
 
@@ -3542,6 +3741,13 @@ mod tests {
             assert!(!r.contains("Access-Control-Allow-Origin"));
             let r = http("GET /health HTTP/1.1\r\nOrigin: null\r\n\r\n");
             assert!(r.contains("Access-Control-Allow-Origin: null"));
+            // v2.9.36 L13: a page learns only that the app is up, not the permissions
+            assert!(!r.contains("\"screen\""), "{}", r);
+            let r = http("GET /health HTTP/1.1\r\nHost: 127.0.0.1:19527\r\n\r\n");
+            assert!(r.contains("\"screen\""), "{}", r);
+            // DNS rebinding: a foreign Host name is refused
+            let r = http("GET /health HTTP/1.1\r\nHost: rebind.evil.example:19527\r\n\r\n");
+            assert!(r.starts_with("HTTP/1.1 403"), "{}", r);
             // GET /record refused
             let r = http("GET /record?q=x&domain=a.com HTTP/1.1\r\n\r\n");
             assert!(r.starts_with("HTTP/1.1 405"), "{}", r);
@@ -3626,6 +3832,61 @@ mod tests {
     }
 
     // v2.9.36 H3/S1: recorder rows get a stable, unique id.
+    #[test]
+    fn token_compare_and_host_check() {
+        assert!(ct_eq(b"abc123", b"abc123"));
+        assert!(!ct_eq(b"abc123", b"abc124"));
+        assert!(!ct_eq(b"abc", b"abc123"));
+        assert!(host_ok(None));
+        assert!(host_ok(Some("127.0.0.1:19527")));
+        assert!(host_ok(Some("localhost:19527")));
+        assert!(host_ok(Some("[::1]:19527")));
+        assert!(!host_ok(Some("evil.example:19527")));
+        assert!(!host_ok(Some("127.0.0.1.evil.example")));
+    }
+
+    #[test]
+    fn page_ws_prefers_the_known_tab() {
+        let json = r#"[{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9/devtools/page/AAA"},{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9/devtools/page/BBB"}]"#;
+        assert_eq!(pick_page_ws(json, "/devtools/page/BBB").as_deref(), Some("/devtools/page/BBB"));
+        // unknown or empty wish: first page as before
+        let first = pick_page_ws(json, "").unwrap();
+        assert!(first.contains("AAA"), "{}", first);
+        let gone = pick_page_ws(json, "/devtools/page/ZZZ").unwrap();
+        assert!(gone.contains("AAA"), "{}", gone);
+    }
+
+    #[test]
+    fn now_parts_shape() {
+        let (stamp, date, time, at) = now_parts();
+        assert_eq!(date.len(), 10, "{}", date);
+        assert_eq!(&date[4..5], "-");
+        assert_eq!(time.len(), 8, "{}", time);
+        assert!(stamp.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '_'), "{}", stamp);
+        assert!(at.starts_with(&date), "{} / {}", at, date);
+    }
+
+    #[test]
+    fn backups_pruned_by_count_and_size() {
+        let d = std::env::temp_dir().join(format!("ez2bk-{}-{}", std::process::id(), random_hex(4)));
+        fs::create_dir_all(&d).unwrap();
+        for i in 0..30 {
+            fs::write(d.join(format!("index-2026{:04}.json", i)), vec![b'x'; 100]).unwrap();
+        }
+        fs::write(d.join("keep-me.txt"), "other file").unwrap();
+        // count: keep 25, but never fewer than 5
+        prune_backups(&d, 25, u64::MAX, u64::MAX, 5);
+        let n = |d: &Path| fs::read_dir(d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("index-")).count();
+        assert_eq!(n(&d), 25);
+        assert!(d.join("index-20260029.json").exists(), "newest kept");
+        assert!(!d.join("index-20260000.json").exists(), "oldest dropped");
+        // size: 100 bytes each, cap 1000 → 10 newest, min keep 12 wins
+        prune_backups(&d, 300, 1000, u64::MAX, 12);
+        assert_eq!(n(&d), 12);
+        assert!(d.join("keep-me.txt").exists(), "only our own copies are touched");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn rows_get_stable_ids() {
         let a = with_row_id("{\"status\":\"done\"}");
