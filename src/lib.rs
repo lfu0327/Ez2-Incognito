@@ -214,9 +214,33 @@ struct RecOpts {
     hl: String,
     egress: String,
     overlay: bool,
+    /// v2.9.36 L3 (off by default): skip result cards inside video / news / image
+    /// packs and other SERP feature blocks when counting the rank.
+    organic_only: bool,
 }
 
+/// v2.9.36 L3: SERP feature containers whose h3 links are not organic results.
+const SERP_FEATURE_SEL: &str = "g-scrolling-carousel,g-section-with-header,#iur,#imagebox_bigimages,.related-question-pair,block-component,.xpdopen,[data-attrid^=\\\"kc:\\\"],div[data-mcpr],.M8OgIe,.YzCcne,video-voyager,[role=\\\"complementary\\\"]";
+
+/// v2.9.36 M2: which search this is inside the current Chrome session (1 = a fresh
+/// incognito profile). Recorded on every row as session_seq.
+static SESSION_SEQ: AtomicU32 = AtomicU32::new(0);
+
 impl RecOpts {
+    fn skip_js(&self) -> String {
+        if self.organic_only {
+            format!("const ez2Skip='{}';", SERP_FEATURE_SEL)
+        } else {
+            "const ez2Skip=null;".to_string()
+        }
+    }
+    fn rank_method(&self) -> &'static str {
+        if self.organic_only {
+            "organic-v1"
+        } else {
+            "all-h3"
+        }
+    }
     fn meta_json(&self) -> String {
         format!(
             "\"schema_version\":{},\"app_version\":\"{}\",\"hl\":\"{}\",\"egress_country\":\"{}\"",
@@ -458,6 +482,7 @@ fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str
     if let Some(port) = reuse_port {
         if let Some(ws_path) = http_get_local(port, "/json/list").and_then(|j| extract_ws_path(&j)) {
             if let Some(mut cdp) = CdpWs::connect(port, &ws_path) {
+                SESSION_SEQ.fetch_add(1, Ordering::AcqRel);
                 send_status(&format!("{} 沿用乾淨無痕視窗前往 Google 首頁（{}）…", idx_label, gl.to_uppercase()));
                 // v2.9.36 H2: mark the current (old) document first. The readiness check
                 // waits until this marker is gone, so an old results page can never be
@@ -517,6 +542,7 @@ fn ensure_live_chrome_cdp(home_url: &str, proxy: &str, idx_label: &str, gl: &str
         return Err(format!("無法連線 Chrome DevTools（埠 {}）", port));
     };
     LIVE_CHROME_PID.store(chrome.id(), Ordering::Release);
+    SESSION_SEQ.store(1, Ordering::Release);
     if let Ok(mut guard) = m.lock() {
         *guard = Some(CleanChromeSession {
             child: chrome,
@@ -1167,28 +1193,76 @@ fn run_with_timeout(cmd: &mut Command, secs: u64) -> Option<std::process::Output
 
 /// v2.9.35 M1: refuse a recording that is missing, empty or too short (typically
 /// the Screen Recording permission was lost after re-signing the app).
-fn check_recording(path: &std::path::Path) -> Result<(), String> {
+fn find_tool(name: &str) -> Option<&'static str> {
+    let c: &[&'static str] = match name {
+        "ffprobe" => &["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"],
+        "ffmpeg" => &["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"],
+        _ => &[],
+    };
+    c.iter().find(|p| std::path::Path::new(p).exists()).copied()
+}
+
+/// v2.9.36 M11: is the frame at `at` seconds one flat colour (black screen,
+/// blank window)? None = could not tell (no ffmpeg, decode error).
+fn frame_is_uniform(path: &std::path::Path, at: f64) -> Option<bool> {
+    let ff = find_tool("ffmpeg")?;
+    let o = run_with_timeout(
+        Command::new(ff)
+            .args(["-v", "error", "-ss", &format!("{:.2}", at.max(0.0)), "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-vf", "signalstats,metadata=print:file=-", "-f", "null", "-"]),
+        30,
+    )?;
+    let txt = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+    let get = |k: &str| -> Option<f64> {
+        let i = txt.find(&format!("lavfi.signalstats.{}=", k))?;
+        let rest = &txt[i + k.len() + 19..];
+        rest.split(|c: char| c.is_whitespace()).next()?.parse().ok()
+    };
+    let (ymin, ymax) = (get("YMIN")?, get("YMAX")?);
+    Some(ymax - ymin <= 6.0)
+}
+
+/// v2.9.36 M1/M11: Ok(warn) — warn is set when the content could not be fully
+/// checked. Err((msg, keep)) — keep=true means the file is kept (renamed) for you
+/// to look at instead of being removed.
+fn check_recording(path: &std::path::Path) -> Result<Option<String>, (String, bool)> {
     let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if size < 20 * 1024 {
-        return Err(format!(
+        return Err((format!(
             "VIDEO_BAD:錄影檔沒有產生或只有 {} KB（多半是「螢幕錄製」權限失效，重新簽章後請到 系統設定 > 隱私權與安全性 > 螢幕錄製 重新勾選），這筆記成失敗",
             size / 1024
-        ));
+        ), false));
     }
-    let probe = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"].iter().find(|p| std::path::Path::new(p).exists());
-    if let Some(fp) = probe {
-        let out = run_with_timeout(
-            Command::new(fp).args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"]).arg(path),
-            30,
-        );
-        if let Some(o) = out {
-            let dur: f64 = String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(-1.0);
-            if o.status.success() && (0.0..1.0).contains(&dur) {
-                return Err(format!("VIDEO_BAD:錄影檔只有 {:.1} 秒，判斷錄影失敗，這筆記成失敗", dur));
-            }
-        }
+    let Some(fp) = find_tool("ffprobe") else {
+        return Ok(Some("影片完整性未檢查（沒有安裝 ffprobe）".to_string()));
+    };
+    let out = run_with_timeout(
+        Command::new(fp).args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"]).arg(path),
+        30,
+    );
+    let Some(o) = out else {
+        return Ok(Some("影片完整性未檢查（ffprobe 逾時）".to_string()));
+    };
+    let dur: f64 = String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(-1.0);
+    if !o.status.success() || dur < 0.0 {
+        return Err(("VIDEO_BAD:錄影檔讀不出長度（檔案可能沒錄完整），這筆記成失敗；原始檔已改名保留為 -bad.mp4".to_string(), true));
     }
-    Ok(())
+    if dur < 1.0 {
+        return Err((format!("VIDEO_BAD:錄影檔只有 {:.1} 秒，判斷錄影失敗，這筆記成失敗", dur), false));
+    }
+    // M11: a recording that is one flat colour at both 1 s and the middle is a
+    // black / blank capture (e.g. macOS asked again for screen-recording permission).
+    let a = frame_is_uniform(path, 1.0);
+    let b = frame_is_uniform(path, dur / 2.0);
+    match (a, b) {
+        (Some(true), Some(true)) => Err((
+            "VIDEO_BAD:錄影畫面整段是單一顏色（多半是黑畫面：macOS 可能又在詢問「螢幕錄製」權限），這筆記成失敗；原始檔已改名保留為 -bad.mp4".to_string(),
+            true,
+        )),
+        (None, _) | (_, None) => Ok(Some("畫面內容未檢查（沒有 ffmpeg 或解碼失敗）".to_string())),
+        _ => Ok(None),
+    }
 }
 
 /// Stop a screencapture started by this app from outside the recording thread
@@ -1876,6 +1950,9 @@ fn record_one_keyword(
     }
 
     let mut cdp = ensure_live_chrome_cdp(&home_url, proxy, idx_label, gl)?;
+    let session_seq = SESSION_SEQ.load(Ordering::Acquire);
+    // v2.9.36 M10: the Google home page is a Google load too.
+    bump_google_loads();
 
     // Wait for Google homepage (or consent.google.com) to finish loading before interacting.
     // v2.9.36 H2: the page must be a new document (no __ez2Old marker), on the home
@@ -2037,6 +2114,12 @@ fn record_one_keyword(
     let mut geo = GeoInfo::default();
     let mut cover_webp_bytes: Option<Vec<u8>> = None;
     let mut full_webp_bytes: Option<Vec<u8>> = None;
+    // v2.9.36 L2: how many result pages were really scanned (Google may have fewer).
+    let mut pages_scanned: u32 = 0;
+    // v2.9.36 L4/S5: GEO detection state and what Google actually searched.
+    let mut geo_unknown = false;
+    let mut final_url = String::new();
+    let mut autocorrect_to = String::new();
 
     for page in 1..=max_pages {
         if REC_CANCEL.load(Ordering::Relaxed) {
@@ -2059,15 +2142,30 @@ fn record_one_keyword(
             // Keep clean incognito Chrome window open on screen so human user may inspect or complete it directly in visible UI
             return Err(format!("CAPTCHA:{}|{}", cap_kind, cap_file));
         }
+        pages_scanned = page;
 
         if page == 1 {
+            // v2.9.36 S5: keep the final search address, and whether Google replaced
+            // the keyword ("Showing results for …"), so a corrected search is never
+            // taken as the rank of the original keyword without a mark.
+            if let Some(r) = cdp.eval_js("JSON.stringify({u:location.href,c:(document.querySelector('#fprs #fprsl, #fprs a.gL9Hy, #taw a.gL9Hy')?.innerText||'').trim()})") {
+                if let Some(val) = json_extract_value_str(&r) {
+                    final_url = extract_json_field_str(&val, "u");
+                    autocorrect_to = extract_json_field_str(&val, "c");
+                }
+            }
             let geo_js = format!(
                 "(()=>{{const dom='{}';{}const rso=document.querySelector('#rso');let hasAio=false,aioCited=false,aioRank=0,fsCited=false,paaCited=false,geoUrl='';const markGeo=(el,txt)=>{{if(!el||el.dataset.ez2Geo)return;el.dataset.ez2Geo='1';el.style.outline='5px solid #7c3aed';el.style.outlineOffset='5px';el.style.boxShadow='0 0 0 9px rgba(6,182,212,0.32)';el.style.borderRadius='10px';const b=document.createElement('div');b.textContent=txt;b.style.cssText='display:inline-block;margin-bottom:6px;padding:3px 10px;border-radius:6px;background:linear-gradient(90deg,#7c3aed,#0891b2);color:#fff;font:700 12.5px/1.4 system-ui,sans-serif';el.prepend(b);}};const aioRe=/AI Overview|AI 摘要|AI 總覽|AI による概要|Übersicht mit KI|Aperçu IA|Panoramica IA|Vista creada con IA|AI-overzicht/i;if(document.querySelector('.M8OgIe,div[data-mcpr],.YzCcne'))hasAio=true;const txtTop=(document.querySelector('#rcnt')?.innerText||'').slice(0,1200);if(aioRe.test(txtTop))hasAio=true;const aioBox=[...document.querySelectorAll('.M8OgIe,div[data-mcpr],.YzCcne,[data-attrid=\"wa:/description\"]')].find(el=>aioRe.test((el.innerText||'').slice(0,400)));if(aioBox){{hasAio=true;let idx=0;for(const a of aioBox.querySelectorAll('a[href]')){{if(!(a.href||'').startsWith('http')||a.closest('[data-text-ad]'))continue;idx++;if(ez2Self(a.href,'')){{aioCited=true;aioRank=idx;geoUrl=a.href;markGeo(a.closest('div[data-hveid]')||a,'🤖 GEO AI 摘要第 '+aioRank+' 引用');break;}}}}}}const fsEl=document.querySelector('.xpdopen,[data-attrid=\"wa:/description\"],block-component');if(fsEl){{const hitA=[...fsEl.querySelectorAll('a[href]')].find(a=>ez2Self(a.href||'',''));if(hitA){{fsCited=true;if(!geoUrl&&(hitA.href||'').startsWith('http'))geoUrl=hitA.href;markGeo(fsEl,'💡 GEO 精選摘要 (第0位)');}}}}const paas=[...document.querySelectorAll('.related-question-pair')];for(const p of paas){{const hitA=[...p.querySelectorAll('a[href]')].find(a=>ez2Self(a.href||'',''));if(hitA){{paaCited=true;if(!geoUrl&&(hitA.href||'').startsWith('http'))geoUrl=hitA.href;markGeo(p,'❓ GEO PAA 相關問題引用');break;}}}}return JSON.stringify({{has_aio:hasAio,aio_cited:aioCited,aio_cite_rank:aioRank,featured_snippet:fsCited,paa_cited:paaCited,geo_url:geoUrl}});}})()",
                 dom_escaped,
                 HOST_JS
             );
-            if let Some(r) = cdp.eval_js(&geo_js) {
-                if let Some(val) = json_extract_value_str(&r) {
+            let geo_val = cdp.eval_js(&geo_js).as_deref().and_then(json_extract_value_str);
+            if geo_val.is_none() {
+                geo_unknown = true;
+                log_rec("  page 1 geo_js FAILED: GEO 未判讀");
+            }
+            {
+                if let Some(val) = geo_val {
                     geo = parse_geo_json(&val);
                     log_rec(&format!("  page 1 geo_js: {}", val));
                     if geo.aio_cited || geo.featured_snippet || geo.paa_cited {
@@ -2080,9 +2178,10 @@ fn record_one_keyword(
         }
 
         let find_js = format!(
-            "(()=>{{const dom='{}';{}const hs=[...document.querySelectorAll('#rso h3, #search h3')];const seen=new Set(),tops=[];let rank=0,hit=null;for(const h of hs){{const a=h.closest('a')||h.querySelector('a');if(!a)continue;const href=a.href||'';if(!href.startsWith('http'))continue;if(a.closest('[data-text-ad]'))continue;const card=a.closest('div.g, div.MjjYud, div[data-hveid]')||a;if(seen.has(card))continue;seen.add(card);rank++;const cite=(card.querySelector('cite')?.innerText||'');const isSelf=ez2Self(href,cite);if(!isSelf&&tops.length<8){{let host='';try{{host=new URL(href).hostname.replace(/^www\\./,'');}}catch(e){{}}if(host)tops.push('#'+rank+' '+host);}}if(isSelf&&!hit){{hit={{card,rank,href,title:(h.innerText||'').trim()}};}}}}if(hit){{hit.card.scrollIntoView({{block:'center',behavior:'instant'}});const r=hit.card.getBoundingClientRect();const topOff=window.outerHeight-window.innerHeight;return JSON.stringify({{found:true,rank:hit.rank,x:Math.round(window.screenX+r.left),y:Math.round(window.screenY+topOff+r.top),w:Math.round(r.width),h:Math.round(r.height),url:hit.href,title:hit.title,tops:tops.join(' · ')}});}}return JSON.stringify({{found:false,total:rank,tops:tops.join(' · ')}});}})()",
+            "(()=>{{const dom='{}';{}{}const hs=[...document.querySelectorAll('#rso h3, #search h3')];const seen=new Set(),tops=[];let rank=0,hit=null;for(const h of hs){{if(ez2Skip&&h.closest(ez2Skip))continue;const a=h.closest('a')||h.querySelector('a');if(!a)continue;const href=a.href||'';if(!href.startsWith('http'))continue;if(a.closest('[data-text-ad]'))continue;const card=a.closest('div.g, div.MjjYud, div[data-hveid]')||a;if(seen.has(card))continue;seen.add(card);rank++;const cite=(card.querySelector('cite')?.innerText||'');const isSelf=ez2Self(href,cite);if(!isSelf&&tops.length<8){{let host='';try{{host=new URL(href).hostname.replace(/^www\\./,'');}}catch(e){{}}if(host)tops.push('#'+rank+' '+host);}}if(isSelf&&!hit){{hit={{card,rank,href,title:(h.innerText||'').trim()}};}}}}if(hit){{hit.card.scrollIntoView({{block:'center',behavior:'instant'}});const r=hit.card.getBoundingClientRect();const topOff=window.outerHeight-window.innerHeight;return JSON.stringify({{found:true,rank:hit.rank,x:Math.round(window.screenX+r.left),y:Math.round(window.screenY+topOff+r.top),w:Math.round(r.width),h:Math.round(r.height),url:hit.href,title:hit.title,tops:tops.join(' · ')}});}}return JSON.stringify({{found:false,total:rank,tops:tops.join(' · ')}});}})()",
             dom_escaped,
-            HOST_JS
+            HOST_JS,
+            opts.skip_js()
         );
 
         // v2.9.35 F1: a failed/timed-out evaluation (Chrome closed, DevTools dropped,
@@ -2132,10 +2231,11 @@ fn record_one_keyword(
                     send_status(&format!("{} 找到標的物：{}，畫紅框錄影中…", idx_label, lbl));
                     // Inject DOM red box + badge on matched card FIRST so cover .jpg, .mp4, and -full.jpg all show it cleanly
                     let mark_js = format!(
-                        "(()=>{{const dom='{}';{}const hs=[...document.querySelectorAll('#rso h3,#search h3')];let target=null;for(const h of hs){{const a=h.closest('a')||h.querySelector('a');if(!a||a.closest('[data-text-ad]'))continue;const card=a.closest('div.g,div.MjjYud,div[data-hveid]')||a;const cite=(card.querySelector('cite')?.innerText||'');if(ez2Self(a.href||'',cite)){{target=card;break;}}}}if(!target)return 'NONE';target.style.outline='6px solid #ef4444';target.style.outlineOffset='6px';target.style.borderRadius='10px';target.style.position='relative';const b=document.createElement('div');b.textContent='{}';b.style.cssText='display:inline-block;margin-bottom:6px;padding:3px 10px;border-radius:6px;background:#ef4444;color:#fff;font:700 13px/1.4 system-ui,sans-serif';target.prepend(b);return 'OK';}})()",
+                        "(()=>{{const dom='{}';{}{}const hs=[...document.querySelectorAll('#rso h3,#search h3')];let target=null;for(const h of hs){{if(ez2Skip&&h.closest(ez2Skip))continue;const a=h.closest('a')||h.querySelector('a');if(!a||a.closest('[data-text-ad]'))continue;const card=a.closest('div.g,div.MjjYud,div[data-hveid]')||a;const cite=(card.querySelector('cite')?.innerText||'');if(ez2Self(a.href||'',cite)){{target=card;break;}}}}if(!target)return 'NONE';target.style.outline='6px solid #ef4444';target.style.outlineOffset='6px';target.style.borderRadius='10px';target.style.position='relative';const b=document.createElement('div');b.textContent='{}';b.style.cssText='display:inline-block;margin-bottom:6px;padding:3px 10px;border-radius:6px;background:#ef4444;color:#fff;font:700 13px/1.4 system-ui,sans-serif';target.prepend(b);return 'OK';}})()",
                         dom_escaped,
                         HOST_JS,
-                        lbl.replace('\'', "")
+                        opts.skip_js(),
+                        js_sq(&lbl)
                     );
                     let _ = cdp.eval_js(&mark_js);
                     thread::sleep(Duration::from_millis(350));
@@ -2237,11 +2337,45 @@ fn record_one_keyword(
         _ if any_geo => (0, 0, true),
         _ => (0, 0, false),
     };
+    let mut video_warn: Option<String> = None;
+    let row_meta = |warns: &[String]| -> String {
+        let mut m = format!(
+            "{},\"session_seq\":{},\"pages_scanned\":{},\"rank_method\":\"{}\"",
+            opts.meta_json(),
+            session_seq,
+            pages_scanned,
+            opts.rank_method()
+        );
+        if geo_unknown {
+            m.push_str(",\"geo_unknown\":true");
+        }
+        if !final_url.is_empty() {
+            m.push_str(&format!(",\"final_url\":\"{}\"", json_escape(&final_url)));
+        }
+        if !autocorrect_to.is_empty() {
+            m.push_str(&format!(",\"autocorrected\":true,\"autocorrect_to\":\"{}\"", json_escape(&autocorrect_to)));
+        }
+        if !warns.is_empty() {
+            m.push_str(&format!(",\"warn\":\"{}\"", json_escape(&warns.join("；"))));
+        }
+        m
+    };
     if has_hit || !only_found {
-        if let Err(e) = check_recording(&tmp_mp4) {
-            log_rec(&e);
-            let _ = fs::remove_file(&tmp_mp4);
-            return Err(e.trim_start_matches("VIDEO_BAD:").to_string());
+        match check_recording(&tmp_mp4) {
+            Ok(w) => video_warn = w,
+            Err((e, keep)) => {
+                log_rec(&e);
+                if keep {
+                    // never delete a recording we could not read: keep it for you.
+                    let bad = out_dir.join(format!("{}-{}-{}-bad.mp4", slug, gl, stamp));
+                    if fs::rename(&tmp_mp4, &bad).is_err() {
+                        log_rec("⚠️ 壞影片改名失敗，暫存檔保留在原處");
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp_mp4);
+                }
+                return Err(e.trim_start_matches("VIDEO_BAD:").to_string());
+            }
         }
     }
     if has_hit {
@@ -2253,10 +2387,7 @@ fn record_one_keyword(
         let final_mp4 = out_dir.join(format!("{}.mp4", base));
         let final_webp = out_dir.join(format!("{}.webp", base));
         let full_name = format!("{}-full.webp", base);
-        let ffmpeg_bin = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
-            .iter()
-            .find(|p| std::path::Path::new(p).exists())
-            .copied();
+        let ffmpeg_bin = find_tool("ffmpeg");
         if let Some(ff) = ffmpeg_bin {
             send_status(&format!("{} 壓縮 MP4 影片中…", idx_label));
             let run_ff = |vf: &str| -> bool {
@@ -2320,12 +2451,24 @@ fn record_one_keyword(
         } else {
             let _ = fs::rename(&tmp_mp4, &final_mp4);
         }
-        if let Some(ref bytes) = cover_webp_bytes {
-            let _ = fs::write(&final_webp, bytes);
+        // v2.9.36 M9: a screenshot is only listed when it was really written.
+        let mut warns: Vec<String> = video_warn.iter().cloned().collect();
+        let cover_ok = cover_webp_bytes
+            .as_ref()
+            .map(|b| !b.is_empty() && fs::write(&final_webp, b).is_ok())
+            .unwrap_or(false);
+        let full_ok = full_webp_bytes
+            .as_ref()
+            .map(|b| !b.is_empty() && fs::write(out_dir.join(&full_name), b).is_ok())
+            .unwrap_or(false);
+        if !cover_ok {
+            warns.push("首圖截圖沒有存成功".to_string());
         }
-        if let Some(ref bytes) = full_webp_bytes {
-            let _ = fs::write(out_dir.join(&full_name), bytes);
+        if !full_ok {
+            warns.push("全頁截圖沒有存成功".to_string());
         }
+        let cover_name = if cover_ok { format!("{}.webp", base) } else { String::new() };
+        let full_field = if full_ok { full_name.clone() } else { String::new() };
         let mp4_kb = fs::metadata(&final_mp4).map(|m| m.len() / 1024).unwrap_or(0);
         let mut geo_parts = Vec::new();
         if geo.aio_cited {
@@ -2350,10 +2493,10 @@ fn record_one_keyword(
         let comp_val = if company.is_empty() { domain } else { company };
         let eff_target_url = if !found_url.is_empty() { found_url.as_str() } else { geo.geo_url.as_str() };
         let entry = format!(
-            "{{\"status\":\"done\",\"f\":\"{}\",\"cover\":\"{}.webp\",\"full\":\"{}\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"target_url\":\"{}\",\"target_title\":\"{}\",\"top_competitors\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"{}\",\"page\":{},\"rank\":{},\"has_aio\":{},\"aio_cited\":{},\"aio_cite_rank\":{},\"featured_snippet\":{},\"paa_cited\":{},\"ai_cited\":{},\"mp4_kb\":{},\"captcha_type\":\"\",\"captcha_status\":\"none\"}}",
+            "{{\"status\":\"done\",\"f\":\"{}\",\"cover\":\"{}\",\"full\":\"{}\",\"k\":\"{}\",\"q\":\"{}\",\"gl\":\"{}\",\"city\":\"{}\",\"company\":\"{}\",\"domain\":\"{}\",\"target_url\":\"{}\",\"target_title\":\"{}\",\"top_competitors\":\"{}\",\"date\":\"{}\",\"time\":\"{}\",\"recorded_at\":\"{}\",\"p\":\"{}\",\"page\":{},\"rank\":{},\"has_aio\":{},\"aio_cited\":{},\"aio_cite_rank\":{},\"featured_snippet\":{},\"paa_cited\":{},\"ai_cited\":{},\"mp4_kb\":{},\"captcha_type\":\"\",\"captcha_status\":\"none\"}}",
             json_escape(&base),
-            json_escape(&base),
-            json_escape(&full_name),
+            json_escape(&cover_name),
+            json_escape(&full_field),
             json_escape(q),
             json_escape(q),
             gl,
@@ -2380,12 +2523,12 @@ fn record_one_keyword(
         let sha = format!(
             "\"sha256\":{{\"mp4\":\"{}\",\"cover\":\"{}\",\"full\":\"{}\"}}",
             sha256_file(&final_mp4),
-            sha256_file(&final_webp),
-            sha256_file(&out_dir.join(&full_name))
+            if cover_ok { sha256_file(&final_webp) } else { String::new() },
+            if full_ok { sha256_file(&out_dir.join(&full_name)) } else { String::new() }
         );
         let entry = add_json_fields(
             &entry,
-            &format!("{},\"abs_rank\":{},{}", opts.meta_json(), if save_page > 0 { found_abs } else { 0 }, sha),
+            &format!("{},\"abs_rank\":{},{}", row_meta(&warns), if save_page > 0 { found_abs } else { 0 }, sha),
         );
         upsert_task_json(out_dir, q, gl, domain, &entry)?;
         send_status(&format!(
@@ -2408,14 +2551,14 @@ fn record_one_keyword(
             time_str,
             recorded_at,
             gl.to_uppercase(),
-            max_pages,
+            pages_scanned.max(1),
             geo.has_aio
         );
-        let entry = add_json_fields(&entry, &format!("{},\"abs_rank\":0", opts.meta_json()));
+        let entry = add_json_fields(&entry, &format!("{},\"abs_rank\":0", row_meta(&[])));
         upsert_task_json(out_dir, q, gl, domain, &entry)?;
-        send_status(&format!("{} 前 {} 頁未找到 {}（已標記完成並略過存檔）", idx_label, max_pages, domain));
+        send_status(&format!("{} 前 {} 頁未找到 {}（已標記完成並略過存檔）", idx_label, pages_scanned, domain));
     } else {
-        let base = format!("{}-{}-{}-notfound-p{}", slug, gl, stamp, max_pages);
+        let base = format!("{}-{}-{}-notfound-p{}", slug, gl, stamp, pages_scanned);
         let final_mp4 = out_dir.join(format!("{}.mp4", base));
         let _ = fs::rename(&tmp_mp4, &final_mp4);
         let mp4_kb = fs::metadata(&final_mp4).map(|m| m.len() / 1024).unwrap_or(0);
@@ -2434,7 +2577,7 @@ fn record_one_keyword(
             time_str,
             recorded_at,
             gl.to_uppercase(),
-            max_pages,
+            pages_scanned.max(1),
             geo.has_aio,
             mp4_kb
         );
@@ -2442,12 +2585,12 @@ fn record_one_keyword(
             &entry,
             &format!(
                 "{},\"abs_rank\":0,\"sha256\":{{\"mp4\":\"{}\"}}",
-                opts.meta_json(),
+                row_meta(&video_warn.iter().cloned().collect::<Vec<_>>()),
                 sha256_file(&final_mp4)
             ),
         );
         upsert_task_json(out_dir, q, gl, domain, &entry)?;
-        send_status(&format!("{} 前 {} 頁未找到 {}｜已存 {}.mp4", idx_label, max_pages, domain, base));
+        send_status(&format!("{} 前 {} 頁未找到 {}｜已存 {}.mp4", idx_label, pages_scanned, domain, base));
     }
     Ok(())
 }
@@ -2485,10 +2628,23 @@ fn auto_record_inner(query_str: &str) {
     let hl_mode = params.get("hlMode").cloned().unwrap_or_else(|| "auto".to_string());
     let hl_manual = params.get("hl").cloned().unwrap_or_default();
     let overlay = matches!(params.get("overlay").map(String::as_str), Some("1" | "true"));
+    // v2.9.36 L3 / M2: both off unless chosen in Tab 3.
+    let organic_only = matches!(params.get("rankMode").map(String::as_str), Some("organic"));
+    let strict = matches!(params.get("strict").map(String::as_str), Some("1" | "true"));
     let daily_cap: usize = params
         .get("dailyCap")
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_DAILY_CAP);
+    // v2.9.36 M8: same folder rule as Tab 4 edits (ez2_write_index) and the HTTP
+    // API, checked before anything is recorded, so a batch never lands in a folder
+    // whose records can't be edited later.
+    if path_in_allowed_root(&out_dir_str).is_none() {
+        send_status(&format!(
+            "ERR:OUTDIR_NOT_ALLOWED:錄影資料夾「{}」不在允許範圍（~/Desktop/hisstw 或 allowed-roots.txt 列出的資料夾）。請改用範圍內的資料夾，或把它加到 allowed-roots.txt 後再開始。",
+            out_dir_str
+        ));
+        return;
+    }
     if queries.is_empty() {
         send_status("ERR:請輸入至少一個關鍵字");
         return;
@@ -2573,7 +2729,7 @@ fn auto_record_inner(query_str: &str) {
                 time_now,
                 recorded_now
             );
-            let pend_meta = RecOpts { hl: hl_for_gl(line_gl, &hl_mode, &hl_manual), egress: egress.clone(), overlay };
+            let pend_meta = RecOpts { hl: hl_for_gl(line_gl, &hl_mode, &hl_manual), egress: egress.clone(), overlay, organic_only };
             let pend = add_json_fields(&pend, &pend_meta.meta_json());
             if let Err(e) = upsert_task_json(&out_dir, q, line_gl, &domain, &pend) {
                 send_status(&format!("ERR:{}", e.trim_start_matches("INDEX_WRITE:")));
@@ -2595,7 +2751,7 @@ fn auto_record_inner(query_str: &str) {
         }
         let hl_owned = hl_for_gl(line_gl, &hl_mode, &hl_manual);
         let hl = hl_owned.as_str();
-        let opts = RecOpts { hl: hl_owned.clone(), egress: egress.clone(), overlay };
+        let opts = RecOpts { hl: hl_owned.clone(), egress: egress.clone(), overlay, organic_only };
         let idx_label = if total > 1 {
             format!("[{}/{}]", i + 1, total)
         } else {
@@ -2632,11 +2788,18 @@ fn auto_record_inner(query_str: &str) {
         if !egress.is_empty() && !gl_matches_country(line_gl, &egress) {
             send_status(&format!("{} ⚠️ 出口 IP 在 {}，但這筆查的是 {}：結果可能不是當地實際排名", idx_label, egress, line_gl.to_uppercase()));
         }
+        // v2.9.36 M10: stop before a keyword that could pass the cap (home page +
+        // up to max_pages result pages), not after.
         let loads_today = google_loads_today(&now_parts().1);
-        if loads_today + 1 > daily_cap {
+        if loads_today + max_pages as usize + 1 > daily_cap {
             close_live_chrome();
-            send_status(&format!("ERR:今天已載入 {} 個 Google 搜尋頁，達到每日上限 {} 頁（所有資料夾合計），為降低被 Google 判定異常流量已停止（可在設定調整）｜成功 {} / 略過 {} / 失敗 {}", loads_today, daily_cap, ok_count, skip_count, err_count));
+            send_status(&format!("ERR:今天已載入 {} 個 Google 頁面（含首頁），再跑下一個關鍵字最多 {} 頁會超過每日上限 {} 頁（所有資料夾合計），為降低被 Google 判定異常流量已停止（可在設定調整）｜成功 {} / 略過 {} / 失敗 {}", loads_today, max_pages + 1, daily_cap, ok_count, skip_count, err_count));
             return;
+        }
+        // v2.9.36 M2 strict evidence mode: every keyword starts in a brand-new
+        // temporary incognito profile (no cookies or history from earlier searches).
+        if strict {
+            close_live_chrome();
         }
         match record_one_keyword(q, &company, &domain, line_gl, hl, eff_city, eff_uule.as_deref(), &proxy, max_pages, only_found, &out_dir, &idx_label, &opts) {
             Ok(()) => {
@@ -3174,14 +3337,14 @@ pub unsafe extern "C" fn ez2_start_auto_record(query_ptr: *const c_char) {
 
 #[no_mangle]
 pub extern "C" fn ez2_show_info() {
-    show_dialog("Ez2 無痕查看（Rust 版）已就緒！\n\n「輔助使用」權限已開啟，直接從報告 HTML 點擊無痕按鈕即可自動執行。");
+    show_dialog("Ez2 無痕查看（Rust 版）已就緒！\n\n「螢幕錄製」已允許，直接從報告 HTML 點擊無痕按鈕即可自動開無痕搜尋與錄影。");
 }
 
 #[no_mangle]
 pub extern "C" fn ez2_show_setup_guide() {
     show_settings_dialog(
-        "首次安裝設定流程（僅需一次）：\n\n1. 建議將「Ez2 無痕查看.app」拖進「應用程式」資料夾（若已在內可略過）。\n2. 點下方「前往系統設定」，在「輔助使用」列表中打開「Ez2 無痕查看」的開關。\n3. 回到報告 HTML 點擊無痕按鈕，即可自動開無痕、紅框閃爍並輸入搜尋。\n\n（若第一次按下按鈕時跳出「自動化」詢問，請按允許）",
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        "首次安裝設定流程（僅需一次）：\n\n1. 建議將「Ez2 無痕查看.app」拖進「應用程式」資料夾（若已在內可略過）。\n2. 點下方「前往系統設定」，在「螢幕與系統錄音」列表中打開「Ez2 無痕查看」的開關，然後重開 App。\n3. 回到報告 HTML 點擊無痕按鈕，即可自動開無痕搜尋並錄影。\n\n（若第一次按下按鈕時跳出「自動化」詢問，請按允許）",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     );
 }
 

@@ -291,6 +291,39 @@ static NSString *ez2_sha256_file(NSString *path) {
     return hex;
 }
 
+// v2.9.36 M6: true while "slim" (archive old MP4s) is moving files; recording
+// start and other index writes are refused until it finishes.
+static volatile BOOL gSlimRunning = NO;
+
+// v2.9.36 M6: read index.json as it is on disk now (repairing rows with raw control
+// characters from older versions), so a restore only touches the affected rows.
+static NSMutableArray *ez2_read_index_rows(NSString *dir) {
+    NSString *path = [dir stringByAppendingPathComponent:@"index.json"];
+    NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!txt) return nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:[txt dataUsingEncoding:NSUTF8StringEncoding] options:NSJSONReadingMutableContainers error:nil];
+    if (![parsed isKindOfClass:[NSArray class]]) {
+        int fixed = 0;
+        char *rep = ez2_repair_index([txt UTF8String], &fixed);
+        if (rep) {
+            NSString *r = [NSString stringWithUTF8String:rep];
+            ez2_free_string(rep);
+            parsed = r ? [NSJSONSerialization JSONObjectWithData:[r dataUsingEncoding:NSUTF8StringEncoding] options:NSJSONReadingMutableContainers error:nil] : nil;
+        }
+    }
+    return [parsed isKindOfClass:[NSArray class]] ? (NSMutableArray *)parsed : nil;
+}
+
+static NSString *ez2_serialize_index_rows(NSArray *rows) {
+    NSMutableArray *lines = [NSMutableArray arrayWithCapacity:rows.count];
+    for (id r in rows) {
+        NSData *d = [NSJSONSerialization dataWithJSONObject:r options:NSJSONWritingWithoutEscapingSlashes error:nil];
+        if (!d) return nil;
+        [lines addObject:[@"  " stringByAppendingString:[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]]];
+    }
+    return lines.count ? [NSString stringWithFormat:@"[\n%@\n]\n", [lines componentsJoinedByString:@",\n"]] : @"[]\n";
+}
+
 // v2.9.34: tell the wizard an index write was refused / failed.
 static void ez2_notify_index_write(int code, NSString *what) {
     if (!gWizWebView) return;
@@ -316,8 +349,10 @@ static void ez2_notify_index_write(int code, NSString *what) {
         NSString *urlCopy = [urlStr copy];
         if ([[urlCopy lowercaseString] hasPrefix:@"ez2incognito://record?"]) {
             NSString *qstr = [urlCopy substringFromIndex:[@"ez2incognito://record?" length]];
-            BOOL authorized = AXIsProcessTrusted();
+            // v2.9.36 M5: Accessibility is no longer needed (no key typing since v2.9.35).
+            // "Set up" now means screen recording is allowed.
             BOOL screenOk = CGPreflightScreenCaptureAccess();
+            BOOL authorized = screenOk;
             BOOL chromeOk = [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
             if (!chromeOk) {
                 NSAlert *al = [[NSAlert alloc] init];
@@ -339,11 +374,10 @@ static void ez2_notify_index_write(int code, NSString *what) {
                 return;
             }
             [self showSetupWizardWindow:authorized screenOk:screenOk expand:YES reason:@"由報告 HTML 帶入自動錄影"];
-            self.pendingInitJS = [NSString stringWithFormat:@"if(window.initLaunchState)initLaunchState(%@,%@,'由報告 HTML 帶入自動錄影',%@);if(window.openRecordFromQuery)openRecordFromQuery(%@);",
-                                  authorized ? @"true" : @"false",
-                                  @"true",
-                                  screenOk ? @"true" : @"false",
-                                  lit];
+            // v2.9.36 L5: showSetupWizardWindow already queued the full 7-argument
+            // initLaunchState (Chrome, ffmpeg, certificate); only add the record request.
+            self.pendingInitJS = [NSString stringWithFormat:@"%@if(window.openRecordFromQuery)openRecordFromQuery(%@);",
+                                  self.pendingInitJS ?: @"", lit];
             return;
         }
         // v2.9.35 M4: plain search links no longer type keys, so no Accessibility prompt.
@@ -448,9 +482,16 @@ static void ez2_notify_index_write(int code, NSString *what) {
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     NSString *body = [message.body isKindOfClass:[NSString class]] ? message.body : @"";
-    if ([body isEqualToString:@"openSettings"]) {
-        prompt_accessibility_if_needed();
-        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
+    if ([body isEqualToString:@"openSettings"] || [body isEqualToString:@"openAxSettings"]) {
+        // v2.9.36 M5: the main setup step opens Screen Recording. Accessibility is only
+        // opened when the user asks for it (openAxSettings, optional / legacy buttons).
+        if ([body isEqualToString:@"openAxSettings"]) {
+            prompt_accessibility_if_needed();
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
+        } else {
+            CGRequestScreenCaptureAccess();
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
+        }
         if (gWizWin) {
             NSRect vf = NSScreen.mainScreen.visibleFrame;
             CGFloat dw = 390.0;
@@ -516,6 +557,11 @@ static void ez2_notify_index_write(int code, NSString *what) {
         run_install_ffmpeg();
     } else if ([body hasPrefix:@"startRecord:"]) {
         NSString *qstr = [body substringFromIndex:[@"startRecord:" length]];
+        if (gSlimRunning) {
+            // v2.9.36 M6: don't start a batch while old MP4s are being archived.
+            [gWizWebView evaluateJavaScript:@"if(window.onRecStatus)onRecStatus('ERR:正在把舊影片搬到 _archive/，請等完成後再開始錄影');" completionHandler:nil];
+            return;
+        }
         ez2_start_auto_record([qstr UTF8String]);
     } else if ([body isEqualToString:@"stopRecord"]) {
         ez2_stop_auto_record();
@@ -817,16 +863,18 @@ static void ez2_notify_index_write(int code, NSString *what) {
                 NSString *indexStr = [rest substringFromIndex:nl2.location + 1];
                 // v2.9.34 P0-2/P0-3: never while a batch is recording; files are
                 // moved to <dir>/_archive/ (never deleted), index written via Rust.
-                if (ez2_is_recording()) {
+                if (ez2_is_recording() || gSlimRunning) {
                     ez2_notify_index_write(1, @"slim");
                     return;
                 }
+                gSlimRunning = YES;
                 // v2.9.35 M9/M10: decide each real destination first, write the index
                 // with those paths, then move; a failed move puts its row back.
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                     NSArray *files = [NSJSONSerialization JSONObjectWithData:[filesJson dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
                     id parsed = [NSJSONSerialization JSONObjectWithData:[indexStr dataUsingEncoding:NSUTF8StringEncoding] options:NSJSONReadingMutableContainers error:nil];
                     if (![files isKindOfClass:[NSArray class]] || ![parsed isKindOfClass:[NSArray class]]) {
+                        gSlimRunning = NO;
                         dispatch_async(dispatch_get_main_queue(), ^{ ez2_notify_index_write(2, @"slim"); });
                         return;
                     }
@@ -849,35 +897,37 @@ static void ez2_notify_index_write(int code, NSString *what) {
                         [taken addObject:destName];
                         destFor[baseName] = destName;
                     }
-                    NSString *(^serialize)(void) = ^NSString *{
-                        NSMutableArray *lines = [NSMutableArray arrayWithCapacity:rows.count];
-                        for (id r in rows) {
-                            NSData *d = [NSJSONSerialization dataWithJSONObject:r options:NSJSONWritingWithoutEscapingSlashes error:nil];
-                            if (!d) return nil;
-                            [lines addObject:[@"  " stringByAppendingString:[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]]];
-                        }
-                        return lines.count ? [NSString stringWithFormat:@"[\n%@\n]\n", [lines componentsJoinedByString:@",\n"]] : @"[]\n";
-                    };
                     // rows the wizard marked: f == "" and archived_f == "_archive/<baseName>"
-                    NSMutableDictionary *rowsFor = [NSMutableDictionary dictionary];   // baseName -> rows
+                    NSMutableSet *wizMarked = [NSMutableSet set];   // archived_f values the wizard set in this run
+                    NSUInteger skippedMissing = 0;
                     for (id r in rows) {
                         if (![r isKindOfClass:[NSMutableDictionary class]]) continue;
                         NSString *af = [r[@"archived_f"] isKindOfClass:[NSString class]] ? r[@"archived_f"] : nil;
                         if (![af hasPrefix:@"_archive/"]) continue;
                         NSString *bn = [af substringFromIndex:[@"_archive/" length]];
-                        if (!destFor[bn]) continue;
+                        if (![files containsObject:bn]) continue;   // archived in an earlier run: leave it
+                        if (!destFor[bn]) {
+                            // v2.9.36 L8: the MP4 is no longer in the folder, so nothing will
+                            // be moved; put the row back the way it was instead of pointing
+                            // it at an _archive/ file that will never exist.
+                            [r removeObjectForKey:@"archived_f"];
+                            r[@"f"] = [bn stringByDeletingPathExtension];
+                            skippedMissing++;
+                            continue;
+                        }
                         r[@"archived_f"] = [@"_archive/" stringByAppendingString:destFor[bn]];
-                        if (!rowsFor[bn]) rowsFor[bn] = [NSMutableArray array];
-                        [rowsFor[bn] addObject:r];
+                        [wizMarked addObject:r[@"archived_f"]];
                     }
-                    NSString *txt = serialize();
+                    NSString *txt = ez2_serialize_index_rows(rows);
                     int rc = txt ? ez2_write_index([dir UTF8String], [txt UTF8String]) : 2;
                     if (rc != 0) {
+                        gSlimRunning = NO;
                         dispatch_async(dispatch_get_main_queue(), ^{ ez2_notify_index_write(rc, @"slim"); });
                         return;   // nothing moved
                     }
                     unsigned long long freedBytes = 0;
                     NSUInteger moved = 0, failed = 0;
+                    NSMutableDictionary *failedSize = [NSMutableDictionary dictionary];   // "_archive/<dest>" -> KB
                     for (NSString *bn in destFor) {
                         NSString *src = [dir stringByAppendingPathComponent:bn];
                         unsigned long long sz = [[fm attributesOfItemAtPath:src error:nil] fileSize];
@@ -886,23 +936,43 @@ static void ez2_notify_index_write(int code, NSString *what) {
                             moved++;
                         } else {
                             failed++;
-                            for (NSMutableDictionary *r in rowsFor[bn] ?: @[]) {
-                                [r removeObjectForKey:@"archived_f"];
-                                r[@"f"] = [bn stringByDeletingPathExtension];
-                                r[@"mp4_kb"] = @(sz / 1024);
-                            }
+                            failedSize[[@"_archive/" stringByAppendingString:destFor[bn]]] = @(sz / 1024);
                         }
                     }
+                    // v2.9.36 M6: a failed move is put back on the index as it is on disk
+                    // now, changing only the rows that point at that file, so nothing
+                    // written meanwhile (a recording, another edit) is overwritten.
                     int rc2 = 0;
                     if (failed) {
-                        NSString *txt2 = serialize();
-                        rc2 = txt2 ? ez2_write_index([dir UTF8String], [txt2 UTF8String]) : 2;
+                        // a recording that starts in between refuses the write (rc 1):
+                        // wait for it and read the file again so its new rows are kept.
+                        for (int tries = 0; tries < 40; tries++) {
+                            if (tries > 0) [NSThread sleepForTimeInterval:3.0];
+                            if (ez2_is_recording()) { rc2 = 1; continue; }
+                            NSMutableArray *now = ez2_read_index_rows(dir);
+                            if (!now) { rc2 = 5; break; }
+                            for (id r in now) {
+                                if (![r isKindOfClass:[NSMutableDictionary class]]) continue;
+                                NSString *af = [r[@"archived_f"] isKindOfClass:[NSString class]] ? r[@"archived_f"] : nil;
+                                if (!af || !failedSize[af] || ![wizMarked containsObject:af]) continue;
+                                NSString *dest = [af substringFromIndex:[@"_archive/" length]];
+                                NSString *orig = nil;
+                                for (NSString *bn in destFor) { if ([destFor[bn] isEqualToString:dest]) { orig = bn; break; } }
+                                if (!orig) continue;
+                                [r removeObjectForKey:@"archived_f"];
+                                r[@"f"] = [orig stringByDeletingPathExtension];
+                                r[@"mp4_kb"] = failedSize[af];
+                            }
+                            NSString *txt2 = ez2_serialize_index_rows(now);
+                            rc2 = txt2 ? ez2_write_index([dir UTF8String], [txt2 UTF8String]) : 2;
+                            if (rc2 != 1) break;
+                        }
                     }
+                    gSlimRunning = NO;
                     unsigned long long freedKB = freedBytes / 1024;
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        if (rc2 != 0) ez2_notify_index_write(rc2, @"slim");
                         if (gWizWebView) {
-                            NSString *js = [NSString stringWithFormat:@"if(window.onMediaSlimmed)onMediaSlimmed(%lu,%llu,%lu);", (unsigned long)moved, freedKB, (unsigned long)failed];
+                            NSString *js = [NSString stringWithFormat:@"if(window.onMediaSlimmed)onMediaSlimmed(%lu,%llu,%lu,%d,%lu);", (unsigned long)moved, freedKB, (unsigned long)failed, rc2, (unsigned long)skippedMissing];
                             [gWizWebView evaluateJavaScript:js completionHandler:nil];
                         }
                     });
@@ -947,8 +1017,10 @@ static void ez2_notify_index_write(int code, NSString *what) {
     ez2_start_http_api();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!self.handledURL) {
-            BOOL authorized = AXIsProcessTrusted();
+            // v2.9.36 M5: Accessibility is no longer needed (no key typing since v2.9.35).
+            // "Set up" now means screen recording is allowed.
             BOOL screenOk = CGPreflightScreenCaptureAccess();
+            BOOL authorized = screenOk;
             BOOL chromeOk = [[NSFileManager defaultManager] fileExistsAtPath:@"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
             if (!chromeOk) {
                 NSAlert *al = [[NSAlert alloc] init];
@@ -982,7 +1054,7 @@ static void ez2_notify_index_write(int code, NSString *what) {
             BOOL isNewer = (lastVer != nil) && ([curVer compare:lastVer options:NSNumericSearch] == NSOrderedDescending);
             BOOL expand = (!authorized) || isNewer;
             NSString *reason = !authorized
-                ? @"首次安裝：請完成 6 步驟確認"
+                ? @"首次安裝：請先允許「螢幕錄製」"
                 : (isNewer ? [NSString stringWithFormat:@"已更新至 v%@（預設展開教學）", curVer]
                            : [NSString stringWithFormat:@"同版本 v%@（預設收合）", curVer]);
             [ud setObject:curVer forKey:@"lastSeenVersion"];
